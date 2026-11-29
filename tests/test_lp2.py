@@ -222,13 +222,22 @@ class ConfigTest(unittest.TestCase):
         c = lp.phase2_config(kmax=3)
         self.assertEqual((c.phase, c.kmax, c.max_min_size), (2, 3, 200.0))
 
-    def test_phase6_is_the_default(self):
+    def test_phase7_is_the_default(self):
         old = {k: os.environ.pop(k, None) for k in ("LP_PHASE", "LP_CAPITAL_USD")}
         try:
             c = lp.from_env()
-            self.assertEqual(c.phase, 6)
-            self.assertEqual((c.wx_window_on, c.wx_window_start_h, c.wx_window_end_h, c.wx_kinds), (1, -72.0, -36.0, "highest"))
-            self.assertEqual(c.wx_cities_allow, "denver,istanbul,moscow,taipei")
+            self.assertEqual(c.phase, 7)
+            # phase 7: from creation to -24 h, every city, fresh selection every 30 min over a 1 h window
+            self.assertEqual((c.wx_window_on, c.wx_window_end_h, c.wx_kinds, c.wx_cities_allow, c.wx_cities_block),
+                             (1, -24.0, "highest", "", ""))
+            self.assertEqual((c.fresh_select, c.lookback_h, c.rebalance_h, c.min_comp_levels, c.keep_bonus),
+                             (1, 1.0, 0.5, 0.0, 1.25))
+            # phase 6 safety stays
+            self.assertEqual((c.taker_floor, c.narrow_spread, c.hold_until_h, c.event_markets_max, c.event_loss_usd),
+                             (0.10, 0.10, 0.0, 0, 8.0))
+            p6 = lp.from_env(phase=6)                     # a resumed phase 6 run keeps its rules
+            self.assertEqual((p6.wx_window_end_h, p6.wx_cities_allow, p6.fresh_select, p6.rebalance_h),
+                             (-36.0, "denver,istanbul,moscow,taipei", 0, 3.0))
             p5 = lp.from_env(phase=5)                     # a resumed phase 5 run keeps its rules
             self.assertEqual((p5.wx_window_on, p5.wx_cities_allow), (0, ""))
             # phase 5: weather only, the position at most N, market loss $4; the H11 fair value stays off
@@ -236,7 +245,7 @@ class ConfigTest(unittest.TestCase):
             p4 = lp.from_env(phase=4)                     # a resumed phase 4 run keeps its rules
             self.assertEqual((p4.weather_only, p4.pos_limit_mult, p4.market_loss_usd), (0, 3.0, 6.0))
             # the phase 2 rules stay (rolling selection, exclusions); phase 4: k = 1, 2 h before a taker close
-            self.assertEqual((c.kmax, c.max_min_size, c.inv_flatten_h, c.rebalance_h), (1, 200.0, 2.0, 3.0))
+            self.assertEqual((c.kmax, c.max_min_size, c.inv_flatten_h, c.rebalance_h), (1, 200.0, 2.0, 0.5))
             self.assertIn("economics_fees", c.exclude_categories)
             # phase 3 FIFO lots and lifetime paper fills stay; the tick-better quotes are gone (the 25-26 Nov loss)
             self.assertEqual((c.exit_improve_ticks, c.reduce_improve_always, c.inv_fifo, c.paper_lifetime), (0, 0, 1, 1))
@@ -666,7 +675,7 @@ class SnapshotTickTest(unittest.TestCase):
                 return {"ts": now, "n_rewarded": 1, "n_eligible": 1, "n_quotable": 1}
             def warm(self, now):
                 return now >= NOW + 1800
-            def rank(self, now):
+            def rank(self, now, keep=()):
                 calls.append(("rank", now))
                 return [mk("C1")], {"m1_pred": 1.0}
 
@@ -1853,3 +1862,96 @@ class Phase6Test(unittest.TestCase):
         self.assertEqual([e["reason"] for e in ev if e["event"] == "exit"], ["early window over"])
         self.assertTrue(any(e["event"] == "flatten" for e in ev))           # the position is closed
         self.assertNotIn("C1", t.st)                                         # flat and exited: the market left
+
+
+class Phase7Test(unittest.TestCase):
+    """Phase 7: weather markets from their creation to 24 h before the local measured day, every city, only with a
+    reward now; the selection takes fresh markets (the latest snapshot, a 1 h window, every 30 min)."""
+    # NOW = 2027-01-15 08:00 UTC; Paris (UTC+1): 17 Jan starts 16 Jan 23:00 UTC (-39 h), 16 Jan at -15 h
+    IN = "Will the highest temperature in Paris be 5°C on January 17?"
+    IN2 = "Will the highest temperature in Seoul (Incheon) be 1°C on January 17?"     # 17 Jan starts 16 Jan 15:00 UTC
+    LATE = "Will the highest temperature in Paris be 5°C on January 16?"
+    LOW = "Will the lowest temperature in Paris be 1°C on January 17?"
+
+    def store(self, fresh=1, **kw):
+        st = StoreTest()
+        st.setUp()
+        qs = {"IN": self.IN, "LATE": self.LATE, "LOW": self.LOW, "NORW": self.IN.replace("5°C", "6°C")}
+        st.metas = {c: meta(c, q=q, event="EP17" if c in ("IN", "NORW") else f"E{c}", created_h=-2.0) for c, q in qs.items()}
+        st.rw = {c: {"rate": 10.0, "v": 4.5, "min": 20.0} for c in ("IN", "LATE", "LOW")}   # NORW: no reward
+        st.books = {f"Y{c}": ([(0.48, 100.0), (0.47, 100.0)], [(0.52, 100.0), (0.53, 100.0)], 0.01) for c in qs}
+        self.st = st
+        cfg = lp.phase7_config(lp_dir=st.tmp, fresh_select=fresh, **kw)
+        calls = []
+
+        def gamma(conds):
+            calls.append(sorted(conds))
+            return st.gamma(conds)
+        self.gamma_calls = calls
+        return lp.SnapStore(cfg, log=lambda *a: None, clock=st.clock, rewards_fn=lambda: st.rw,
+                            books_fn=lambda toks: {t: st.books[t] for t in toks if t in st.books}, gamma_fn=gamma)
+
+    def test_preset(self):
+        c = lp.phase7_config(lp_dir=tempfile.mkdtemp())
+        self.assertEqual((c.phase, c.wx_window_end_h, c.wx_cities_allow, c.wx_cities_block, c.wx_kinds), (7, -24.0, "", "", "highest"))
+        self.assertEqual((c.fresh_select, c.lookback_h, c.rebalance_h, c.min_comp_levels), (1, 1.0, 0.5, 0.0))
+        self.assertEqual((c.pos_limit_mult, c.market_loss_usd, c.taker_floor, c.event_loss_usd), (1.0, 4.0, 0.10, 8.0))
+
+    def add_new(self):
+        new = "Will the highest temperature in Paris be 7°C on January 17?"     # created after the first snapshot
+        self.st.metas["NEW"] = meta("NEW", q=new, event="EP17", created_h=-0.2)
+        self.st.rw["NEW"] = {"rate": 10.0, "v": 4.5, "min": 20.0}
+        self.st.books["YNEW"] = ([(0.48, 100.0)], [(0.52, 100.0)], 0.01)
+
+    def test_a_new_market_is_selected_at_once(self):
+        store = self.store(max_share=1.0)                           # (two markets: no 40% share cap)
+        store.take(NOW - 1800)
+        self.add_new()
+        store.take(NOW)
+        self.assertEqual(self.gamma_calls[-1], ["NEW"])          # only the new market's metadata is fetched
+        self.assertTrue(store.warm(NOW))                          # a 1 h window: warm after two snapshots
+        target, summary = store.rank(NOW)
+        # rewarded, "highest", inside the window (-39 h): IN and NEW (two buckets of one event); not LATE (-15 h,
+        # after -24 h), not LOW ("lowest"), not NORW (no reward)
+        self.assertEqual(sorted(m["cond"] for m in target), ["IN", "NEW"])
+        self.assertGreater(summary["available_cap"], 0)
+        self.assertEqual(summary["available_markets"], 2)
+
+    def test_phase6_rule_misses_new_markets(self):
+        old = self.store(fresh=0, max_share=1.0)                 # candidates from the window's first snapshot
+        old.take(NOW - 1800)
+        self.add_new()
+        old.meta["NEW"] = lp.meta_of(self.st.gamma(["NEW"])["NEW"])     # even with its metadata known
+        old.take(NOW)
+        self.assertNotIn("NEW", [m["cond"] for m in old.rank(NOW)[0]])
+
+    def test_keep_bonus(self):
+        store = self.store(quote_budget_usd=25.0, max_share=1.0)    # room for one market
+        self.st.metas["S"] = meta("S", q=self.IN2, event="ES17", created_h=-2.0)
+        self.st.rw["S"] = {"rate": 11.0, "v": 4.5, "min": 20.0}     # pays a little more than IN (10)
+        self.st.books["YS"] = ([(0.48, 100.0), (0.47, 100.0)], [(0.52, 100.0), (0.53, 100.0)], 0.01)
+        for t in (NOW - 1800, NOW):
+            store.take(t)
+        free = store.rank(NOW)[0]
+        self.assertEqual([m["cond"] for m in free], ["S"])
+        kept = store.rank(NOW, keep={"IN"})[0]                     # IN already quoted: 1.25 x 10 > 11, it stays
+        self.assertEqual([m["cond"] for m in kept], ["IN"])
+        self.assertAlmostEqual(kept[0]["m1_usd_day"] * 11 / 10, free[0]["m1_usd_day"], places=3)   # without the bonus
+        self.assertEqual([m["cond"] for m in store.rank(NOW, keep={"LOW"})[0]], ["S"])
+
+    def test_exit_at_minus_24_h(self):
+        tmp = tempfile.mkdtemp()
+        clock = Clock(NOW + 14.5 * 3600)                    # Paris 17 Jan: -24.5 h
+        cfg = lp.phase7_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0)
+        j = lp.Journal(os.path.join(tmp, "paper.jsonl"), clock=clock)
+        t = lp.LPTest(cfg, FakeEx(), j, [mk("C1", q=self.IN, event="EP17")], log=lambda *a: None, clock=clock,
+                      books_fn=lambda toks: {x: ([(0.48, 100.0)], [(0.52, 100.0)], 0.01) for x in toks})
+        rate = lambda: {c: {"v": 4.5, "min": 20.0, "rate": 10.0} for c in t.st}
+        asyncio.run(t.step(clock.t, rate()))
+        self.assertIsNotNone(t.st["C1"].orders["bid"])
+        clock.t += 3600                                      # -23.5 h
+        asyncio.run(t.step(clock.t, rate()))
+        self.assertEqual([e["reason"] for e in journal_events(j) if e["event"] == "exit"], ["early window over"])
+        r = lp.phase6_check([{"event": "rebalance", "ts": 0, "markets": {"C1": {"q": self.IN, "N": 20.0}}, "exiting": {}}]
+                            + journal_events(j), cfg)
+        self.assertEqual(r["bad"], 0)

@@ -417,13 +417,16 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10}.get(phase, 20)                 # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10}.get(phase, 20)          # net per $100 a day of the phase's preregistration
     if last:
-        nxt = last["ts"] + lp.from_env(phase=2).rebalance_h * 3600
+        nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
+        sm = last.get("summary") or {}
         out.append(f"- переотбор: последний {time.strftime('%m-%d %H:%M UTC', time.gmtime(last['ts']))}, следующий ~"
                    f"{time.strftime('%H:%M UTC', time.gmtime(nxt))}; рынков {len(last.get('target') or [])}, котировки на "
-                   f"${last.get('quote_cap', 0):.0f}, прогноз M1 ${(last.get('summary') or {}).get('m1_pred', 0):.2f}/день; "
-                   f"переотборов {len(reb)}, обновление портфеля {fmt(r.get('turnover'), '{:.0%}')}")
+                   f"${last.get('quote_cap', 0):.0f}, прогноз M1 ${sm.get('m1_pred', 0):.2f}/день; "
+                   f"переотборов {len(reb)}, обновление портфеля {fmt(r.get('turnover'), '{:.0%}')}"
+                   + (f"; доступно без бюджета: рынков {sm['available_markets']}, котировки ${sm.get('available_cap', 0):.0f}, "
+                      f"M1 ${sm.get('available_m1', 0):.2f}/день" if "available_markets" in sm else ""))
     else:
         out.append("- переотбора ещё не было")
     out += [f"- 30-минутных окон: {r.get('windows', 0)}; M1 портфеля ${fmt(r.get('m1_usd_day'))}/день, на $100 котировок "
@@ -439,8 +442,10 @@ def _phase2_lines(events, now, phase=2):
             f"({r.get('flatten_contracts', 0):.0f} контрактов, ${r.get('flatten_cost_usd', 0.0):.2f}), рынков завершено {r.get('retired', 0)}",
             f"- простой {fmt(r.get('downtime_h'))} ч; запусков процесса {r.get('process_starts', 0)}; ошибок {r.get('errors', 0)}", ""]
     if phase >= 6:                                      # research/PREREG_PHASE6.md: the rules of the early window
-        c6 = lp.phase6_check(events, lp.from_env(phase=phase))
-        out[-1:-1] = [f"- правила фазы 6: котировок вне окна −72…−36 ч / вне городов **{c6['bad']}** из {c6['places']} "
+        cfg6 = lp.from_env(phase=phase)
+        c6 = lp.phase6_check(events, cfg6)
+        win = (f"до {cfg6.wx_window_end_h:g} ч" if phase >= 7 else f"{cfg6.wx_window_start_h:g}…{cfg6.wx_window_end_h:g} ч")
+        out[-1:-1] = [f"- правила фазы {phase}: котировок вне окна ({win}) / вне городов **{c6['bad']}** из {c6['places']} "
                       f"(критерий 0); наибольшая позиция {c6['max_pos_n']:.1f} N (критерий ≤ 2 N); блокировки "
                       + (", ".join(f"{k} {v}" for k, v in sorted(c6['blocks'].items())) or "нет") + "; рынков по городам "
                       + (", ".join(f"{k} {v}" for k, v in sorted(c6['cities'].items())) or "пока нет"),
