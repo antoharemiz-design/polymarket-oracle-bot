@@ -132,6 +132,12 @@ class LPConfig:
     taker_floor: float = 1.0           # a taker close never sells below the reference price minus this (never buys
                                        #   above it plus this); reference = mean narrow-book mid of the last ref_window_s
     ref_window_s: float = 1800.0       #   (else the last narrow-book mid; never narrow: no taker close)
+    # phase 7 (29 Nov, research/PREREG_PHASE7.md): weather markets live only 35-45 h before their measured day, so the
+    # selection cannot wait for 24 h of history
+    fresh_select: int = 0              # 1: candidates are the markets eligible in the LATEST snapshot (not the window's
+                                       #   first), new rewarded markets get their metadata at once
+    keep_bonus: float = 1.0            # M1 multiplier of the markets already in the target when re-selecting (> 1:
+                                       #   fewer markets leave and come back between two re-selections)
     hold_until_h: float = 1e9          # weather: a position the taker cannot close keeps its sell quote up to this
                                        #   local hour of its measured day; from then on no quotes (taker tries above the
                                        #   floor go on) and what is left is held to resolution
@@ -189,6 +195,11 @@ PHASE6 = {"wx_window_on": 1, "wx_window_start_h": -72.0, "wx_window_end_h": -36.
           "wx_cities_allow": "denver,istanbul,moscow,taipei", "wx_cities_block": "seoul,tokyo,helsinki,paris,wellington",
           "wx_kinds": "highest", "event_markets_max": 0, "event_loss_usd": 8.0,
           "narrow_spread": 0.10, "taker_floor": 0.10, "ref_window_s": 1800.0, "hold_until_h": 0.0}
+# phase 7 = phase 6 (safety, all buckets, event limit) quoted from a market's creation to 24 h before its local
+# measured day, in every city, only markets with a reward now (research/PREREG_PHASE7.md): the selection takes fresh
+# markets (the latest snapshot, a 1 h window, every 30 min), ranked by M1 per dollar = the reward pool x our share
+PHASE7 = {"wx_window_start_h": -72.0, "wx_window_end_h": -24.0, "wx_cities_allow": "", "wx_cities_block": "",
+          "fresh_select": 1, "lookback_h": 1.0, "rebalance_h": 0.5, "min_comp_levels": 0.0, "keep_bonus": 1.25}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -199,11 +210,11 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 6) picks the defaults:
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 7) picks the defaults:
     phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults). A resumed run keeps the phase it started
     with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 6)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 7)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -218,6 +229,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 6:
         for k, v in PHASE6.items():
+            setattr(c, k, v)
+    if c.phase >= 7:
+        for k, v in PHASE7.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -260,6 +274,16 @@ def phase6_config(**kw) -> LPConfig:
     """LPConfig with the phase 6 settings (phase 5 + early window + city lists), for tests and research tools."""
     c = phase5_config(phase=6)
     for k, v in PHASE6.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase7_config(**kw) -> LPConfig:
+    """LPConfig with the phase 7 settings (phase 6 + fresh selection, every city, quoted to -24 h)."""
+    c = phase6_config(phase=7)
+    for k, v in PHASE7.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -1038,6 +1062,12 @@ class SnapStore:
             with open(self.meta_path + ".tmp", "w") as f:
                 json.dump({"ts": now, "meta": self.meta}, f)
             os.replace(self.meta_path + ".tmp", self.meta_path)
+        elif missing and cfg.fresh_select:              # phase 7: a market new to the rewards, known at once
+            gm = self.gamma_fn(missing)
+            self.meta.update({c: meta_of(m) for c, m in gm.items()})
+            with open(self.meta_path + ".tmp", "w") as f:
+                json.dump({"ts": self.meta_ts, "meta": self.meta}, f)
+            os.replace(self.meta_path + ".tmp", self.meta_path)
         ok = [c for c in rw if eligible(self.meta.get(c), now, self.exclude, min_age_days=cfg.min_age_days,
                                         min_hours_left=cfg.min_days_left * 24)]
         toks = {c: self.meta[c]["token"] for c in ok if self.meta[c].get("token")}
@@ -1077,16 +1107,20 @@ class SnapStore:
         os.replace(os.path.join(self.dir, "state.json.tmp"), os.path.join(self.dir, "state.json"))
         return summary
 
-    def rank(self, now):
+    def rank(self, now, keep=()):
         """Target portfolio now: rank() over the window, then the market dicts the test loop quotes (N = k x min,
         reward parameters and tick of the latest snapshot where the market was quotable). Markets closer than
-        min_hours_left to their end are left out. Returns (target markets, summary)."""
+        min_hours_left to their end are left out. keep: the current target (phase 7: its M1 counts keep_bonus times
+        in the ranking). Returns (target markets, summary)."""
         cfg = self.cfg
         w = self.window(now)
         snaps = [e["rows"] for e in w]
         # candidates: the markets rewarded and eligible at the window's first snapshot (as in the simulator runs of
-        # 20 Nov: markets new within the window, still without competitors, did worse), still eligible now
-        first = set(w[0].get("elig") or w[0]["rows"]) if w else set()
+        # 20 Nov: markets new within the window, still without competitors, did worse), still eligible now.
+        # Phase 7: at the latest snapshot (a weather market lives 35-45 h before its day: it is never 24 h old
+        # inside the window)
+        ref = (w[-1] if cfg.fresh_select else w[0]) if w else None
+        first = set(ref.get("elig") or ref["rows"]) if ref else set()
         left = cfg.min_hours_left if cfg.exit_at_end else -1e6
         cands = sorted(c for c in first if eligible(self.meta.get(c), now, self.exclude, min_hours_left=left))
         if cfg.weather_only:                            # phase 5: only markets the fair value model can value
@@ -1148,8 +1182,21 @@ class SnapStore:
                         x = dict(x, m1_k=x["m1_k"][:kc] + [x["m1_k"][kc - 1]] * (cfg.kmax - kc))
                     out.append(x)
                 return out
+        bonus = {c for c in keep} if cfg.keep_bonus != 1.0 else set()
+        if bonus:                                       # phase 7: the markets already quoted rank keep_bonus higher
+            inner = adjust
+
+            def adjust(rows):
+                rows = inner(rows) if inner else rows
+                return [dict(x, m1_k=[v * cfg.keep_bonus for v in x["m1_k"]]) if x["cond"] in bonus else x for x in rows]
         rows, chosen = rank(snaps, events, cfg.kmax, cfg.min_comp_levels, cfg.quote_budget_usd, cfg.markets_max,
                             cfg.max_share, cands=cands, adjust=adjust, per_event=cfg.event_markets_max)
+        for x in rows + chosen:                         # the predicted M1 without the bonus (adjust() made new
+            if x["cond"] in bonus:                      # dicts; allocate() copies them: no dict is seen twice)
+                x["m1_k"] = [v / cfg.keep_bonus for v in x["m1_k"]]
+        for x in chosen:
+            if x["cond"] in bonus:
+                x["m1_usd_day"] /= cfg.keep_bonus
         out = []
         for x in chosen:
             c, m = x["cond"], self.meta[x["cond"]]
@@ -1163,7 +1210,10 @@ class SnapStore:
         tot = sum(x["m1_usd_day"] for x in out)
         summary = {"snapshots": len(w), "span_h": (w[-1]["ts"] - w[0]["ts"]) / 3600 if w else 0.0, "candidates": len(cands),
                    "passed": len(rows), "markets": len(out), "quote_cap": sum(x["quote_cap"] for x in out), "m1_pred": tot,
-                   "largest_share": max((x["m1_usd_day"] / tot for x in out), default=0.0) if tot else 0.0}
+                   "largest_share": max((x["m1_usd_day"] / tot for x in out), default=0.0) if tot else 0.0,
+                   # what the filters left before the budget: the capacity of the strategy
+                   "available_markets": len(rows), "available_cap": round(sum(x["cap_k"][0] for x in rows), 2),
+                   "available_m1": round(sum(x["m1_k"][0] for x in rows), 2)}
         if cfg.related_filter:
             summary["groups_merged"] = groups_merged
         if cfg.flow_filter:
@@ -1962,7 +2012,8 @@ class LPTest:
                      exiting={c: s.exit_since for c, s in self.st.items() if s.exit_since is not None})
         self.log(f"rebalance: {len(want)} markets, quote capital ${cap:.0f}, predicted M1 "
                  f"${sum(float(m.get('m1_usd_day') or 0.0) for m in target):.2f}/day; +{len(added)} new, "
-                 f"{len(resized)} resized, {len(retired)} exiting")
+                 f"{len(resized)} resized, {len(retired)} exiting; available {summary.get('available_markets', '?')} "
+                 f"markets, ${summary.get('available_cap', 0):.0f} of quotes, M1 ${summary.get('available_m1', 0):.2f}/day")
 
     def _event_lost(self, ev):
         """Phase 6: the markets of event ev (live and retired) lost event_loss_usd together, or it is blocked."""
@@ -2115,7 +2166,7 @@ class LPTest:
             now = self.clock()
         if self.pending_target is None and self.store.warm(now) and (
                 self.last_rebalance is None or now - self.last_rebalance >= self.cfg.rebalance_h * 3600 - 60):
-            target, summary = await asyncio.to_thread(self.store.rank, now)
+            target, summary = await asyncio.to_thread(self.store.rank, now, set(self.target))
             self.pending_target = (target, summary, now)
 
     async def _snapshots(self):

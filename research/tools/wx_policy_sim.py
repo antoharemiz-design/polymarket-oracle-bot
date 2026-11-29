@@ -11,6 +11,7 @@ order refilled after a fill waits `cooldown` before it may grow the position aga
 at the touch. A position is closed by a taker order at the far touch minus 1 c of slippage when its oldest lot is
 older than `hold_h`, when the policy's stop time comes (`stop_h` local hours of the measured day; None = never) and
 when the mid leaves [0.10, 0.90]. A market whose own loss passes `market_loss` is closed and left.
+--conds FILE (a JSON list of condition ids) keeps only those markets, e.g. the ones with a reward.
 --one-per-event keeps one market per event (the one with the most reward over its life); --per-slot K instead takes,
 per event and 3 h slot, the K markets with the most reward in that slot (the bot re-selects its markets every 3 h,
 at most event_markets_max per event, polybot.lp.allocate), with trading at the all-market rate per $100 of quotes.
@@ -57,6 +58,10 @@ POLICIES = {
     "phase 5, fair value only (one 0.03)":   dict(stop_h=0, start_h=-72, hold_h=2.0, cooldown_s=300, vol=0.10,
                                                   market_loss=4.0, cap=20.0, fv=(0.03, 0.20)),
     "phase 5, early only (-72..-36 h)":      dict(stop_h=-36, start_h=-72, hold_h=2.0, cooldown_s=300, vol=0.10,
+                                                  market_loss=4.0, cap=20.0),
+    "phase 5, creation..-24 h":             dict(stop_h=-24, start_h=-72, hold_h=2.0, cooldown_s=300, vol=0.10,
+                                                  market_loss=4.0, cap=20.0),
+    "phase 5, creation..-12 h":             dict(stop_h=-12, start_h=-72, hold_h=2.0, cooldown_s=300, vol=0.10,
                                                   market_loss=4.0, cap=20.0),
     "phase 5, -36..-12 h":                   dict(stop_h=-12, start_h=-36, hold_h=2.0, cooldown_s=300, vol=0.10,
                                                   market_loss=4.0, cap=20.0),
@@ -258,7 +263,10 @@ def main():
         cities = set(arg("--cities", "").split(",")) - {""}
         n = 0
         rows = []
+        only = set(json.load(open(arg("--conds", "")))) if arg("--conds", "") else None
         for d, res, pt, pp in mk:
+            if only is not None and d["meta"]["conditionId"] not in only:
+                continue                               # --conds: only these markets (e.g. the rewarded ones)
             if cities and (d["meta"].get("event") or "").split("-on-")[0].replace("highest-temperature-in-", "") not in cities:
                 continue
             if (pol.get("fv") is not None or "--only-fair" in sys.argv) and d["meta"]["conditionId"] not in fair_all:
