@@ -93,6 +93,20 @@ class SimExchangeTest(unittest.TestCase):
         self.assertEqual((within["size"], bal), (20.0, (0.0, 0.0)))
         self.assertTrue(any(x.startswith("taker close success") and "floor 0.46" in x for x in log))
 
+    def test_live_check_round_trip(self):
+        # phase 8 live-check: buy 5 YES, then sell them with the bot's own taker close (floor: mid - 10 c)
+        out = []
+
+        async def body(sim, ex, m):
+            book = {sim.yes: ([(0.48, 500.0)], [(0.52, 500.0)], 0.01)}
+            ok = await lp.sell_round_trip(ex, m, [(0.48, 500.0)], [(0.52, 500.0)], out=out.append, books_fn=lambda t: book)
+            return ok, await ex.balances(m)
+        sim, (ok, bal), log = self.run_with(body)
+        self.assertTrue(ok, out)
+        self.assertLess(bal[0], 1.0)                         # the shares are sold
+        self.assertTrue(any(x.startswith("taker close success") for x in log))
+        self.assertTrue(out[0].startswith("   bought 5.00 YES"), out)
+
     def test_taker_close_of_a_long_no(self):
         async def body(sim, ex, m):
             await ex.place(m, "ask", 0.52, 20.0)            # BUY NO at 0.48
