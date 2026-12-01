@@ -125,6 +125,11 @@ PASS всех — можно предлагать шаг 2. FAIL — испра�
 **Шаг 2 — live**, только после PASS шага 1 и решения пользователя:
 
 1. `sudo polybot branch main` — live работает только с `main`.
+1a. **Длительность 72 ч.** Установщик записал в `/etc/polybot/env` строку `LP_TEST_DAYS=2`, и она перекрывает 72 ч
+    пресета: шаг 1 идёт «из 48». Перед live заменить её:
+    ```bash
+    sudo sed -i 's/^LP_TEST_DAYS=.*/LP_TEST_DAYS=3/' /etc/polybot/env
+    ```
 2. `sudo polybot live-check` — нужно `RESULT: OK`, включая пункт 8 «taker close test on the real exchange»
    (настоящая сделка на центы).
 3. `sudo polybot mode live` — ввести `LIVE`.
