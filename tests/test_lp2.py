@@ -222,11 +222,17 @@ class ConfigTest(unittest.TestCase):
         c = lp.phase2_config(kmax=3)
         self.assertEqual((c.phase, c.kmax, c.max_min_size), (2, 3, 200.0))
 
-    def test_phase7_is_the_default(self):
+    def test_phase8_is_the_default(self):
         old = {k: os.environ.pop(k, None) for k in ("LP_PHASE", "LP_CAPITAL_USD")}
         try:
             c = lp.from_env()
-            self.assertEqual(c.phase, 7)
+            self.assertEqual(c.phase, 8)
+            # phase 8: the user's live terms of 30 Nov
+            self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.min_rate_usd, c.test_days),
+                             (150.0, 200.0, 30.0, 10.0, 3.0))
+            self.assertEqual((c.pos_hard_mult, c.inflight_s, c.live_sell_test, c.equity_stop), (2.0, 180.0, 1, 1))
+            p7 = lp.from_env(phase=7)                     # a resumed phase 7 run keeps its rules
+            self.assertEqual((p7.quote_budget_usd, p7.min_rate_usd, p7.pos_hard_mult, p7.live_sell_test), (200.0, 0.0, 0.0, 0))
             # phase 7: from creation to -24 h, every city, fresh selection every 30 min over a 1 h window
             self.assertEqual((c.wx_window_on, c.wx_window_end_h, c.wx_kinds, c.wx_cities_allow, c.wx_cities_block),
                              (1, -24.0, "highest", "", ""))
@@ -249,7 +255,7 @@ class ConfigTest(unittest.TestCase):
             self.assertIn("economics_fees", c.exclude_categories)
             # phase 3 FIFO lots and lifetime paper fills stay; the tick-better quotes are gone (the 25-26 Nov loss)
             self.assertEqual((c.exit_improve_ticks, c.reduce_improve_always, c.inv_fifo, c.paper_lifetime), (0, 0, 1, 1))
-            self.assertEqual((c.capital_usd, c.quote_budget_usd, c.stop_loss_usd), (300.0, 200.0, 60.0))
+            self.assertEqual((c.capital_usd, c.quote_budget_usd, c.stop_loss_usd), (200.0, 150.0, 30.0))
             self.assertEqual((c.sell_to_reduce, c.liquidate_on_stop, c.equity_stop, c.wx_local_stop_h), (1, 1, 1, 0.0))
             p3 = lp.from_env(phase=3)                     # a resumed phase 3 run keeps its rules
             self.assertEqual((p3.exit_improve_ticks, p3.sell_to_reduce, p3.kmax), (1, 0, 5))
@@ -1272,8 +1278,27 @@ class LiveCheckTest(unittest.TestCase):
         self.assertEqual(ex.placed, [("C1", "bid", 0.35, 5.0)])      # 10 ticks below the best bid, exchange minimum
         self.assertEqual(ex.cancelled, ["oid-1"])
         self.assertEqual([(b[0], b[1]) for b in self.built], [("Y1", "SELL"), ("N1", "BUY")])   # built, never posted
-        self.assertTrue(any(x.startswith("8. note: no relayer key") for x in log))
+        self.assertTrue(any(x.startswith("9. note: no relayer key") for x in log))
+        self.assertFalse(any(x.startswith("8. taker close test") for x in log))     # phases 4-7: no real trade
         self.assertIn("RESULT: OK", log[-1])
+
+    def test_phase8_sells_on_the_real_exchange(self):
+        calls = []
+
+        async def trip(ex, m, bids, asks, out=print, **kw):
+            calls.append((m["yes"], m["no"], bids[0][0], asks[0][0]))
+            return True
+        with mock.patch.object(lp, "sell_round_trip", trip):
+            rc, log, _ = self.run_check(300.0, 10 ** 12, cfg=lp.phase8_config())
+        self.assertEqual((rc, calls), (0, [("Y1", "N1", 0.45, 0.47)]))
+        self.assertTrue(any(x.startswith("8. taker close test on the real exchange") for x in log))
+
+        async def fail(*a, **kw):
+            return False
+        with mock.patch.object(lp, "sell_round_trip", fail):
+            rc, log, _ = self.run_check(300.0, 10 ** 12, cfg=lp.phase8_config())
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("the taker close test failed" in x for x in log))
 
     def test_taker_close_contract_is_checked(self):
         rc, log, _ = self.run_check(300.0, 10 ** 12, broken_sdk=True)
@@ -1955,3 +1980,97 @@ class Phase7Test(unittest.TestCase):
         r = lp.phase6_check([{"event": "rebalance", "ts": 0, "markets": {"C1": {"q": self.IN, "N": 20.0}}, "exiting": {}}]
                             + journal_events(j), cfg)
         self.assertEqual(r["bad"], 0)
+
+
+class Phase8Test(unittest.TestCase):
+    """Phase 8: phase 7 live and small; markets with a reward of $10 a day or more; |YES - NO| bounded by 2N even
+    when re-priced orders fill late (phase 7 paper: 2.4 N); the money of a live run in status.md."""
+    IN = Phase7Test.IN
+
+    def make(self, books):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = Clock(NOW)
+        cfg = lp.phase8_config(lp_dir=self.tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        self.j = lp.Journal(os.path.join(self.tmp, "paper.jsonl"), clock=self.clock)
+        self.ex = FakeEx()
+        self.books = books
+        return lp.LPTest(cfg, self.ex, self.j, [mk("C1", q=self.IN, event="EP17")], log=lambda *a: None, clock=self.clock,
+                         books_fn=lambda toks: {x: self.books[x] for x in toks})
+
+    def step(self, t, dt=0.0):
+        self.clock.t += dt
+        asyncio.run(t.step(self.clock.t, {c: {"v": 4.5, "min": 20.0, "rate": 10.0} for c in t.st}))
+
+    def test_late_fills_of_repriced_orders_stay_within_2n(self):
+        books = {"YC1": ([(0.48, 100.0)], [(0.52, 100.0)], 0.01)}
+        t = self.make(books)
+        self.step(t)
+        o1 = t.st["C1"].orders["bid"][0]
+        books["YC1"] = ([(0.49, 100.0)], [(0.53, 100.0)], 0.01)          # the best bid moves: re-priced
+        self.step(t, 5)
+        o2 = t.st["C1"].orders["bid"][0]
+        self.assertNotEqual(o1, o2)
+        self.assertEqual(t.st["C1"].inflight_sizes(self.clock.t, 180.0), (20.0, 20.0))   # both cancelled sides may fill
+        books["YC1"] = ([(0.50, 100.0)], [(0.54, 100.0)], 0.01)          # again: 0 + 20 + 20 + 20 > 2N
+        self.step(t, 5)
+        self.assertIsNone(t.st["C1"].orders["bid"])                       # the bid waits
+        # the worst case arrives: both cancelled bids filled late
+        self.ex.inject = [{"order": o, "mkt": "C1", "side": "bid", "price": p, "size": 20.0, "ts": self.clock.t, "done": True}
+                          for o, p in ((o1, 0.48), (o2, 0.49))]
+        self.step(t, 1)
+        self.assertLessEqual(t.st["C1"].pos(), 40.0 + 1e-9)               # at most 2N
+        self.assertEqual(t.st["C1"].inflight_sizes(self.clock.t, 180.0)[0], 0.0)
+        self.assertIsNone(t.st["C1"].orders["bid"])                       # long 2N: no bid at all
+        # phase 7 (no bound) would have re-quoted the bid after the second re-price
+        t7 = lp.LPTest(lp.phase7_config(lp_dir=tempfile.mkdtemp(), poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0,
+                                        vol_risk_usd=0.0), FakeEx(), lp.Journal(os.path.join(tempfile.mkdtemp(), "p.jsonl")),
+                       [mk("C1", q=self.IN, event="EP17")], log=lambda *a: None, clock=self.clock,
+                       books_fn=lambda toks: {x: self.books[x] for x in toks})
+        for b in (0.48, 0.49, 0.50):
+            books["YC1"] = ([(b, 100.0)], [(b + 0.04, 100.0)], 0.01)
+            asyncio.run(t7.step(self.clock.t, {"C1": {"v": 4.5, "min": 20.0, "rate": 10.0}}))
+            self.clock.t += 5
+        self.assertIsNotNone(t7.st["C1"].orders["bid"])
+
+    def test_inflight_expires(self):
+        books = {"YC1": ([(0.48, 100.0)], [(0.52, 100.0)], 0.01)}
+        t = self.make(books)
+        self.step(t)
+        for b in (0.49, 0.50):
+            books["YC1"] = ([(b, 100.0)], [(b + 0.04, 100.0)], 0.01)
+            self.step(t, 5)
+        self.assertIsNone(t.st["C1"].orders["bid"])
+        self.step(t, 181)                                                 # no late fill came: quoting again
+        self.assertIsNotNone(t.st["C1"].orders["bid"])
+
+    def test_reward_floor(self):
+        st = Phase7Test()
+        store = st.store(max_share=1.0, min_rate_usd=10.0)
+        st.st.rw["LOW"]["rate"] = 0.0
+        st.st.metas["CHEAP"] = meta("CHEAP", q="Will the highest temperature in Paris be 9°C on January 17?", event="EP17",
+                                    created_h=-2.0)
+        st.st.rw["CHEAP"] = {"rate": 6.0, "v": 4.5, "min": 20.0}           # rewarded, but under $10 a day
+        st.st.books["YCHEAP"] = ([(0.48, 100.0)], [(0.52, 100.0)], 0.01)
+        for t in (NOW - 1800, NOW):
+            store.take(t)
+        self.assertEqual([m["cond"] for m in store.rank(NOW)[0]], ["IN"])
+        store.cfg.min_rate_usd = 0.0
+        self.assertEqual(sorted(m["cond"] for m in store.rank(NOW)[0]), ["CHEAP", "IN"])
+
+    def test_live_money(self):
+        day = lambda h: NOW + h * 3600
+        ev = [{"event": "equity", "ts": day(0), "equity": 200.0},
+              {"event": "m1", "ts": day(1), "usd": 10.0}, {"event": "m1", "ts": day(2), "usd": 5.0},
+              {"event": "markout", "ts": day(1), "horizon": 600, "markout": 0.01, "size": 20.0},
+              {"event": "markout", "ts": day(1), "horizon": 600, "markout": -0.02, "size": 10.0},
+              {"event": "markout", "ts": day(1), "horizon": 60, "markout": 0.5, "size": 10.0},
+              {"event": "fill", "ts": day(1)},
+              {"event": "earnings", "ts": day(20), "day": time.strftime("%Y-%m-%d", time.gmtime(day(1))), "by_market": {"C1": 12.0}},
+              {"event": "equity", "ts": day(21), "equity": 211.5}]
+        r = lp.live_money(ev)
+        self.assertEqual((r["paid"], r["m1_paid_days"], r["ratio"], r["equity0"], r["equity"]), (12.0, 15.0, 0.8, 200.0, 211.5))
+        self.assertAlmostEqual(r["days"][0]["markout600_c"], 0.0)          # (20 x 1 c - 10 x 2 c) / 30
+        from polybot import service
+        md = "\n".join(service._live_lines(ev))
+        self.assertIn("Live: деньги (фаза 8)", md)
+        self.assertIn("**0.80**", md)

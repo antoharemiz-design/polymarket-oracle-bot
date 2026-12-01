@@ -417,7 +417,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10}.get(phase, 20)          # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -478,6 +478,23 @@ def _phase2_lines(events, now, phase=2):
     return out
 
 
+def _live_lines(events):
+    """status.md of a live phase 8 run: the wallet and, by UTC day, the model's M1 against the rewards paid, the 600 s
+    markout and the fills (research/PREREG_PHASE8.md, criteria 1-3)."""
+    r = lp.live_money(events)
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    d_eq = (r["equity"] - r["equity0"]) if r["equity"] is not None and r["equity0"] is not None else None
+    out = ["## Live: деньги (фаза 8)", "",
+           f"- кошелёк (USDC + позиции по mid): на старте ${fmt(r['equity0'])}, сейчас ${fmt(r['equity'])}, "
+           f"изменение ${fmt(d_eq)} (награды входят, когда выплачены)",
+           f"- выплачено наград за полные дни ${fmt(r['paid'])} против M1 модели ${fmt(r['m1_paid_days'])}: "
+           f"**{fmt(r['ratio'])}** (критерий: не меньше 0.6)", "",
+           "| День (UTC) | M1 модели, $ | Выплачено, $ | Выплачено / M1 | Markout 600 с, ц | Исполнений |", "|---|---|---|---|---|---|"]
+    for x in r["days"]:
+        out.append(f"| {x['day']} | {fmt(x['m1'])} | {fmt(x['paid'])} | {fmt(x['ratio'])} | {fmt(x['markout600_c'])} | {x['fills']} |")
+    return out + [""]
+
+
 def render_status(data, now=None, log_lines=50):
     now = now or time.time()
     st = _read_json(os.path.join(data, "service_status.json"), {}) or {}
@@ -536,6 +553,8 @@ def render_status(data, now=None, log_lines=50):
     events = lp.load_events(run_dir, mode)
     if events and cfg.phase >= 2:
         out += _phase2_lines(events, now, phase=cfg.phase)
+    if events and mode == "live" and cfg.phase >= 8:
+        out += _live_lines(events)
     elif events:
         qcap = sum(float(m.get("quote_cap") or 0.0) for m in markets.values()) or None
         r = lp.phase1(events, m1_per_100_min=cfg.m1_per_100_min, quote_cap_usd=qcap)

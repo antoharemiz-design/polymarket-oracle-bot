@@ -138,6 +138,12 @@ class LPConfig:
                                        #   first), new rewarded markets get their metadata at once
     keep_bonus: float = 1.0            # M1 multiplier of the markets already in the target when re-selecting (> 1:
                                        #   fewer markets leave and come back between two re-selections)
+    # phase 8 (1 Dec, research/PREREG_PHASE8.md): small live
+    min_rate_usd: float = 0.0          # a market is selected only with a reward of at least this many dollars a day
+    pos_hard_mult: float = 0.0         # > 0: |YES - NO| may not reach more than this x N even if every order cancelled in
+    inflight_s: float = 180.0          #   the last inflight_s and every resting order fill (phase 7 paper: 2.4 N after
+                                       #   re-priced orders filled late); a quote that could break it waits
+    live_sell_test: int = 0            # 1: live-check also buys 5 shares and sells them back by the bot's taker close
     hold_until_h: float = 1e9          # weather: a position the taker cannot close keeps its sell quote up to this
                                        #   local hour of its measured day; from then on no quotes (taker tries above the
                                        #   floor go on) and what is left is held to resolution
@@ -200,6 +206,10 @@ PHASE6 = {"wx_window_on": 1, "wx_window_start_h": -72.0, "wx_window_end_h": -36.
 # markets (the latest snapshot, a 1 h window, every 30 min), ranked by M1 per dollar = the reward pool x our share
 PHASE7 = {"wx_window_start_h": -72.0, "wx_window_end_h": -24.0, "wx_cities_allow": "", "wx_cities_block": "",
           "fresh_select": 1, "lookback_h": 1.0, "rebalance_h": 0.5, "min_comp_levels": 0.0, "keep_bonus": 1.25}
+# phase 8 = phase 7 live and small (research/PREREG_PHASE8.md, user's terms of 30 Nov): quotes $150, capital $200,
+# stop $30, markets with a reward of $10 a day or more, 72 h; the position bound counts orders that may fill late
+PHASE8 = {"quote_budget_usd": 150.0, "capital_usd": 200.0, "stop_loss_usd": 30.0, "min_rate_usd": 10.0, "test_days": 3.0,
+          "pos_hard_mult": 2.0, "inflight_s": 180.0, "live_sell_test": 1}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -210,11 +220,11 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 7) picks the defaults:
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 8) picks the defaults:
     phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults). A resumed run keeps the phase it started
     with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 7)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 8)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -232,6 +242,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 7:
         for k, v in PHASE7.items():
+            setattr(c, k, v)
+    if c.phase >= 8:
+        for k, v in PHASE8.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -284,6 +297,16 @@ def phase7_config(**kw) -> LPConfig:
     """LPConfig with the phase 7 settings (phase 6 + fresh selection, every city, quoted to -24 h)."""
     c = phase6_config(phase=7)
     for k, v in PHASE7.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase8_config(**kw) -> LPConfig:
+    """LPConfig with the phase 8 settings (phase 7, small live sizes, reward of $10 a day or more, position bound)."""
+    c = phase7_config(phase=8)
+    for k, v in PHASE8.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -1126,6 +1149,10 @@ class SnapStore:
         if cfg.weather_only:                            # phase 5: only markets the fair value model can value
             from . import wxfair
             cands = [c for c in cands if wxfair.parse_market((self.meta.get(c) or {}).get("question", ""), now)]
+        if cfg.min_rate_usd > 0:                        # phase 8: a reward of at least min_rate_usd a day (the latest
+            def rate_of(c):                             # snapshot that could quote the market)
+                return next((e["q"][c][0] for e in reversed(w) if c in e["q"]), 0.0)
+            cands = [c for c in cands if rate_of(c) + 1e-9 >= cfg.min_rate_usd]
         if cfg.wx_window_on or cfg.wx_cities_allow or cfg.wx_cities_block or cfg.wx_kinds:
             def p6_ok(c):                               # phase 6: allowed city and kind, and the early window is open
                 q = (self.meta.get(c) or {}).get("question", "")     # at some time before the next rebalance (the
@@ -1696,6 +1723,7 @@ class MarketState:
         self.mark = None                                # phase 6: the last mid of a narrow book (spread <= narrow_spread)
         self.marks = []                                 # phase 6: (ts, mid) of the narrow books, the last hour
         self.wait = None                                # phase 6: why the last taker close could not fill (kind, ts)
+        self.inflight = {}                              # phase 8: cancelled order id -> [side, size left, cancel ts]
         self.fair = None                                # H11: (ts, fair value, fair - mid) at the last step
         self.book = None                                # (bids, asks) of the other orders at the last step
         try:
@@ -1768,6 +1796,20 @@ class MarketState:
         loss limits use, so a one-sided book cannot trip them."""
         m = self.mark if self.mark is not None else self.mid
         return self.cash + (self.yes * m + self.no * (1 - m) if m is not None else 0.0)
+
+    def note_cancelled(self, cur, now):
+        """Phase 8: a cancelled order may still fill (a trade matched before the cancel, reported later). Orders that
+        sell the token held cannot grow |YES - NO| and are not kept."""
+        if cur and not (len(cur) > 4 and cur[4]):
+            side = "bid" if self.orders.get("bid") is cur else "ask" if self.orders.get("ask") is cur else None
+            if side:
+                self.inflight[cur[0]] = [side, float(cur[3]), now]
+
+    def inflight_sizes(self, now, keep_s):
+        """Phase 8: (bid, ask) contracts of the cancelled orders of the last keep_s that may still fill."""
+        self.inflight = {k: v for k, v in self.inflight.items() if now - v[2] <= keep_s and v[1] > 1e-9}
+        return (sum(v[1] for v in self.inflight.values() if v[0] == "bid"),
+                sum(v[1] for v in self.inflight.values() if v[0] == "ask"))
 
     def ref_price(self, now, window_s):
         """Phase 6: reference price of the taker closes: the mean narrow-book mid of the last window_s, else the last
@@ -1942,6 +1984,8 @@ class LPTest:
         a["contracts"] += f["size"]
         s.book_fill(f["side"], f["price"], f["size"], sell=bool(f.get("sell")))
         s.lot_update(f["ts"], f["size"] if f["side"] == "bid" else -f["size"])
+        if f["order"] in s.inflight:                    # phase 8: a cancelled order filled after all
+            s.inflight[f["order"]][1] -= f["size"]
         grows = (f["side"] == "bid") == (s.pos() > 0)
         if self.cfg.fill_cooldown_s > 0 and grows:      # an informed sweep: do not stand in its way again at once
             s.cool[f["side"]] = f["ts"] + self.cfg.fill_cooldown_s
@@ -2102,6 +2146,8 @@ class LPTest:
             cur = s.orders[side_]
             if cur:
                 res = await self.ex.cancel(s.m, cur[0])
+                for o in (s.orders.values() if res == "market" else [cur]):
+                    s.note_cancelled(o, now)
                 s.orders = {"bid": None, "ask": None} if res == "market" else dict(s.orders, **{side_: None})
                 self.j.write("cancel", mkt=s.m["cond"], side=side_, price=cur[1], scope=res)
         kw = {"sell": True} if self.cfg.sell_to_reduce else {}
@@ -2341,6 +2387,8 @@ class LPTest:
                 resize = (cur[3] < size[side] - 1e-9 if was_sell else abs(cur[3] - size[side]) > 1e-9) if cur else False
                 if cur and (want[side] is None or abs(cur[1] - want[side]) > 1e-9 or resize or was_sell != sell[side]):
                     res = await self.ex.cancel(s.m, cur[0])
+                    for o in (list(s.orders.values()) if res == "market" else [cur]):
+                        s.note_cancelled(o, now)
                     if res == "market":
                         s.orders = {"bid": None, "ask": None}
                     else:
@@ -2349,6 +2397,11 @@ class LPTest:
                     self._a(cond)["cancels"] += 1
             for side in ("bid", "ask"):
                 if s.orders[side] is None and want[side] is not None and size[side] > 0:
+                    if self.cfg.pos_hard_mult > 0:         # phase 8: even if every order cancelled in the last
+                        ib, ia = s.inflight_sizes(now, self.cfg.inflight_s)   # inflight_s (this step's included)
+                        worst = (s.pos() + ib if side == "bid" else -s.pos() + ia) + size[side]   # and this one
+                        if worst > self.cfg.pos_hard_mult * s.m["N"] + 1e-9:                    # fill: wait
+                            continue
                     oid = await self.ex.place(s.m, side, want[side], size[side], **({"sell": True} if sell[side] else {}))
                     if oid:
                         s.orders[side] = (oid, want[side], now, size[side], sell[side])
@@ -2483,6 +2536,8 @@ class LPTest:
         self.log(f"STOP: {what}; limit -{self.cfg.stop_loss_usd:.0f}")
         await self.ex.cancel_all()
         for x in self.st.values():
+            for o in list(x.orders.values()):
+                x.note_cancelled(o, now)
             x.orders = {"bid": None, "ask": None}
         self.j.write("stop", reason=self.stopped, pnl=pnl)
         if self.cfg.liquidate_on_stop and any(abs(x.pos()) >= self.cfg.dust_shares for x in self.st.values()):
@@ -2520,6 +2575,8 @@ class LPTest:
                     if getattr(self.ex, "in_book", False):  # live: order state unknown, start clean
                         await self.ex.cancel_all()
                         for x in self.st.values():
+                            for o in list(x.orders.values()):
+                                x.note_cancelled(o, now)
                             x.orders = {"bid": None, "ask": None}
                 await asyncio.sleep(max(0.0, self.cfg.poll_s - (self.clock() - now)))
         except asyncio.CancelledError:
@@ -2716,6 +2773,34 @@ def phase6_check(events, cfg=None):
             "held_to_resolution": len(held)}
 
 
+def live_money(events):
+    """Phase 8: the money of a live run by UTC day: M1 of the model (the "m1" samples), the rewards Polymarket paid
+    (the "earnings" event written at the day change), the 600 s markout (cents, size-weighted) and the fills; the
+    wallet (the "equity" events: USDC + positions at mid) at the start and now."""
+    day = lambda ts: time.strftime("%Y-%m-%d", time.gmtime(ts))
+    d = collections.defaultdict(lambda: {"m1": 0.0, "paid": None, "mk_c": 0.0, "mk_n": 0.0, "fills": 0})
+    eq = [e for e in events if e.get("event") == "equity" and e.get("equity") is not None]
+    for e in events:
+        ev = e.get("event")
+        if ev == "m1":
+            d[day(e["ts"])]["m1"] += float(e.get("usd") or 0.0)
+        elif ev == "earnings":
+            d[e["day"]]["paid"] = sum(float(v) for v in (e.get("by_market") or {}).values())
+        elif ev == "markout" and e.get("horizon") == 600:
+            x = d[day(e["ts"])]
+            x["mk_c"] += 100 * float(e["markout"]) * float(e["size"]); x["mk_n"] += float(e["size"])
+        elif ev == "fill":
+            d[day(e["ts"])]["fills"] += 1
+    days = [{"day": k, "m1": round(v["m1"], 2), "paid": None if v["paid"] is None else round(v["paid"], 2),
+             "ratio": round(v["paid"] / v["m1"], 2) if v["paid"] is not None and v["m1"] > 0 else None,
+             "markout600_c": round(v["mk_c"] / v["mk_n"], 2) if v["mk_n"] else None, "fills": v["fills"]}
+            for k, v in sorted(d.items())]
+    full = [x for x in days if x["paid"] is not None and x["m1"] > 0]
+    return {"days": days, "paid": round(sum(x["paid"] for x in full), 2), "m1_paid_days": round(sum(x["m1"] for x in full), 2),
+            "ratio": round(sum(x["paid"] for x in full) / sum(x["m1"] for x in full), 2) if full else None,
+            "equity0": eq[0]["equity"] if eq else None, "equity": eq[-1]["equity"] if eq else None}
+
+
 def phase2(events, net_per100_min=20.0, cv_max=0.5, share_max=0.4, ratio_min=0.6, hours=48.0):
     """Phase 2 paper report (research/PREREG_PHASE2.md) over the first `hours` hours of quoting (from the first
     start event). Per $100 of quote capital (the target portfolio's capital, averaged over the 30-minute windows):
@@ -2833,9 +2918,34 @@ async def _live_exec():
                                  os.environ.get("POLYMARKET_RELAYER_ADDRESS", "").strip())
 
 
+async def sell_round_trip(ex, m, bids, asks, out=print, books_fn=None, size=5.0, floor=0.10):
+    """Phase 8 live-check: the bot's taker close on the real exchange, which phase 3 never managed and phases 4-7 only
+    ran in the SDK simulator. A market BUY of `size` YES (about size x the best ask, at most 2 c above it), then the
+    bot's own close: a market SELL of the shares held, never below the mid minus `floor`. Costs the spread on 5
+    shares and the fees, a few cents. True when both legs filled and the shares are gone; if the sale fails, the
+    shares stay in the wallet (sell them on polymarket.com)."""
+    r = await ex.take(m, "bid", size, bids, asks, sell=False)
+    if not r or r.get("size", 0.0) <= 1e-9:
+        out(f"   !! the market BUY did not fill: {r}")
+        return False
+    held = (await ex.balances(m))[0]
+    out(f"   bought {r['size']:.2f} YES at {r['price']:.3f}; the wallet holds {held:.2f}")
+    bk = (await asyncio.to_thread(books_fn or books, [m["yes"]])).get(m["yes"])
+    b2, a2 = (bk[0], bk[1]) if bk else (bids, asks)
+    mid = (b2[0][0] + a2[0][0]) / 2 if b2 and a2 else bids[0][0]
+    r2 = await ex.take(m, "ask", held, b2, a2, sell=True, limit=round(mid - floor, 6))
+    left = (await ex.balances(m))[0]
+    if not r2 or r2.get("size", 0.0) <= 1e-9 or left >= 1.0:
+        out(f"   !! the taker close did not sell the shares: {r2}; the wallet holds {left:.2f} YES")
+        return False
+    out(f"   sold {r2['size']:.2f} YES at {r2['price']:.3f} (floor {mid - floor:.3f}); the wallet holds {left:.2f} YES; "
+        f"round trip cost about ${r['size'] * r['price'] - r2['size'] * r2['price']:.2f}")
+    return True
+
+
 async def live_check(cfg, out=print):
     """Before a live run (research/PREREG_PHASE3.md, step 0): the keys, the wallet, the exchange allowance and the
-    order path, without spending money. One post-only BUY of the exchange minimum size rests 10 ticks below the
+    order path, without spending money (phase 8, live_sell_test: plus a real 5-share round trip, sell_round_trip). One post-only BUY of the exchange minimum size rests 10 ticks below the
     best bid of a liquid rewarded market for a few seconds and is cancelled; it fills only if that market falls
     10 ticks within seconds (then it is a normal small position, closed by the bot's rules or by hand).
     Returns 0 when every step passed, 1 otherwise."""
@@ -2921,10 +3031,19 @@ async def live_check(cfg, out=print):
                 "polymarket.com with this wallet, then check again")
         else:
             out("7. note: no conditional token allowance (only needed with sell_to_reduce)")
+        if cfg.live_sell_test:                         # phase 8: the close path on the real exchange (real money)
+            out(f"8. taker close test on the real exchange: buy 5 YES of \"{(g.get('question') or cond)[:50]}\" and "
+                f"sell them back with the bot's close (costs a few cents)")
+            mk = {"cond": cond, "yes": m["token"], "no": m["no"], "tick": tick, "fee_rate": m.get("fee_rate", 0.0)}
+            bk = (await asyncio.to_thread(books, [m["token"]])).get(m["token"])
+            if not bk or not bk[0] or not bk[1]:
+                bad("no book for the taker close test")
+            elif not await sell_round_trip(ex, mk, bk[0], bk[1], out):
+                bad("the taker close test failed: no live run until it passes")
         if os.environ.get("POLYMARKET_RELAYER_KEY") and os.environ.get("POLYMARKET_RELAYER_ADDRESS"):
-            out("8. relayer key: set (YES + NO pairs can be merged)")
+            out("9. relayer key: set (YES + NO pairs can be merged)")
         elif cfg.sell_to_reduce:
-            out("8. note: no relayer key: polymarket-client cannot merge YES + NO pairs without one; with "
+            out("9. note: no relayer key: polymarket-client cannot merge YES + NO pairs without one; with "
                 "sell_to_reduce the bot forms no pairs, pairs made by hand wait for the outcome ($1 each)")
         else:
             bad("no relayer key: polymarket-client merges pairs only through the relayer (with a relayer or builder "
