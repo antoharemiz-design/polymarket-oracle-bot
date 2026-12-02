@@ -48,7 +48,10 @@ class LPConfig:
     quote_budget_usd: float = 100.0    # resting quotes; the rest is reserve for inventory and unmerged pairs
     max_min_size: float = 20.0         # only markets whose rewards_min_size (our quote size N) is at most this
     pos_limit_mult: float = 3.0        # |YES - NO| <= 3N
-    stop_loss_usd: float = 50.0        # mark-to-market loss (rewards excluded) that stops the test
+    stop_loss_usd: float = 50.0        # mark-to-market loss (rewards excluded) that stops the test; with equity_stop
+                                       #   also the loss of the wallet (rewards included once paid)
+    mtm_stop_usd: float = 0.0          # > 0 (phase 8): the mark-to-market stop (rewards excluded) at this loss instead;
+                                       #   stop_loss_usd then is the wallet's stop only (real money, rewards included)
     poll_s: float = 5.0
     sample_s: float = 60.0
     window_s: float = 1800.0           # phase 1: summary written to the journal every 30 minutes
@@ -209,7 +212,10 @@ PHASE7 = {"wx_window_start_h": -72.0, "wx_window_end_h": -24.0, "wx_cities_allow
 # phase 8 = phase 7 live and small (research/PREREG_PHASE8.md, user's terms of 30 Nov): quotes $150, capital $200,
 # stop $30, markets with a reward of $10 a day or more, 72 h; the position bound counts orders that may fill late
 PHASE8 = {"quote_budget_usd": 150.0, "capital_usd": 200.0, "stop_loss_usd": 30.0, "min_rate_usd": 10.0, "test_days": 3.0,
-          "pos_hard_mult": 2.0, "inflight_s": 180.0, "live_sell_test": 1}
+          "pos_hard_mult": 2.0, "inflight_s": 180.0, "live_sell_test": 1,
+          # user, 2 Dec: the $30 stop is on the wallet (real money, rewards included once paid); the mark-to-market
+          # without the rewards (the strategy's income) stops at $45, a backstop if the wallet cannot be read
+          "mtm_stop_usd": 45.0}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -2499,8 +2505,9 @@ class LPTest:
             except OSError:
                 pass
             pm = self.pnl_mark()                       # phase 6: at narrow-book marks (= pnl in phases 1-5)
-            if pm <= -self.cfg.stop_loss_usd and not self.stopped:
-                await self._stop(f"stop_loss {pm:.2f}", pm, f"mark-to-market {pm:.2f}", now)
+            lim = self.cfg.mtm_stop_usd or self.cfg.stop_loss_usd    # phase 8: its own limit (rewards excluded)
+            if pm <= -lim and not self.stopped:
+                await self._stop(f"stop_loss {pm:.2f}", pm, f"mark-to-market {pm:.2f} (rewards excluded)", now, lim)
         every = self.cfg.equity_every_s if self.cfg.equity_stop else 600.0
         if hasattr(self.ex, "collateral") and now - self.last_equity >= every:
             self.last_equity = now                      # the real result of a live run: rewards paid, fees and all
@@ -2519,7 +2526,7 @@ class LPTest:
                 self.j.write("equity", collateral=round(cash, 6), positions_usd=round(pos, 6), equity=round(eq, 6))
                 if self.cfg.equity_stop and eq - self.equity0 <= -self.cfg.stop_loss_usd and not self.stopped:
                     await self._stop(f"equity_stop {eq - self.equity0:.2f}", self.pnl(),
-                                     f"wallet equity {eq:.2f} vs {self.equity0:.2f} at the start", now)
+                                     f"wallet equity {eq:.2f} vs {self.equity0:.2f} at the start", now, self.cfg.stop_loss_usd)
             except Exception as e:
                 self.log(f"equity read failed: {e!r}")
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
@@ -2529,11 +2536,11 @@ class LPTest:
                 self.j.write("earnings", day=self.day, by_market={c: float(v) for c, v in e.items()})
         self.day = day
 
-    async def _stop(self, reason, pnl, what, now):
+    async def _stop(self, reason, pnl, what, now, limit=None):
         """The loss stop: every quote is cancelled; with liquidate_on_stop every position is then closed by taker orders
         (step(), retried every flatten_retry_s, at most liquidate_max_h); run() ends after that."""
         self.stopped = reason
-        self.log(f"STOP: {what}; limit -{self.cfg.stop_loss_usd:.0f}")
+        self.log(f"STOP: {what}; limit -{limit if limit is not None else self.cfg.stop_loss_usd:.0f}")
         await self.ex.cancel_all()
         for x in self.st.values():
             for o in list(x.orders.values()):
@@ -3144,7 +3151,7 @@ def cli(cmd, args):
                 if bal.balance / 1e6 < cfg.capital_usd * 0.9:
                     raise SystemExit(f"collateral ${bal.balance / 1e6:.2f} is below the planned ${cfg.capital_usd:.0f}")
                 if bal.balance / 1e6 > cfg.capital_usd * 1.5:
-                    print(f"warning: wallet holds ${bal.balance / 1e6:.2f}; the stop protects only ${cfg.stop_loss_usd:.0f} of MTM loss")
+                    print(f"warning: wallet holds ${bal.balance / 1e6:.2f}; the stop protects only ${cfg.stop_loss_usd:.0f} of it")
                 await LPTest(cfg, ex, Journal(os.path.join(cfg.lp_dir, "live.jsonl")), sel).run()
             finally:
                 await ex.close()
