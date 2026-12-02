@@ -107,6 +107,20 @@ class SimExchangeTest(unittest.TestCase):
         self.assertTrue(any(x.startswith("taker close success") for x in log))
         self.assertTrue(out[0].startswith("   bought 5.00 YES"), out)
 
+    def test_stale_balance_cache_is_refreshed(self):
+        # 2 Dec live: after maker fills the exchange's cached token balance lagged (the wallet read $17 low)
+        async def body(sim, ex, m):
+            await ex.place(m, "bid", 0.48, 20.0)
+            sim.trade(sim.yes, "SELL", 0.48, 20.0)
+            await ex.fills([m])
+            return await ex.balances(m), await ex.balances(m, fresh=True), await ex.collateral(fresh=True)
+        sim, (stale, fresh, cash), log = self.run_with(body, stale_cache=True)
+        self.assertEqual(stale, (0.0, 0.0))                  # the cached answer
+        self.assertEqual(fresh, (20.0, 0.0))                 # after /balance-allowance/update
+        self.assertAlmostEqual(cash, 300.0 - 20 * 0.48)
+        self.assertIn(("GET", "clob.polymarket.com", "/balance-allowance/update"),
+                      [(r[0], r[1], r[2]) for r in sim.requests])
+
     def test_taker_close_of_a_long_no(self):
         async def body(sim, ex, m):
             await ex.place(m, "ask", 0.52, 20.0)            # BUY NO at 0.48

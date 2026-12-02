@@ -32,7 +32,7 @@ E6 = 10 ** 6
 
 class SimExchange:
     def __init__(self, cond=None, tick=0.01, bids=((0.48, 500.0), (0.47, 500.0)), asks=((0.52, 500.0), (0.53, 500.0)),
-                 usdc=300.0, relayer=True, clock=time.time):
+                 usdc=300.0, relayer=True, clock=time.time, stale_cache=False):
         self.cond = cond or "0x" + "ab" * 32
         self.yes, self.no = "1" + "1" * 70, "2" + "2" * 70
         self.tick = tick
@@ -44,6 +44,10 @@ class SimExchange:
         self.orders = {}                             # our resting orders: id -> dict
         self.trades = []                             # account trades (ClobTrade JSON)
         self.requests = []                           # (method, host, path) of every request, for the tests
+        # the CLOB answers /balance-allowance from a cache that maker fills do not update; /balance-allowance/update
+        # refreshes it (live, 2 Dec): stale_cache=True plays that, the cache starting at the opening balances
+        self.stale_cache = stale_cache
+        self.cache = dict(self.bal)
         self.merges = []                             # merged amounts (shares)
         self.wallet = None
         self.txs = {}
@@ -168,10 +172,16 @@ class SimExchange:
             return ok({"minimum_tick_size": self.tick})
         if path == "/neg-risk":
             return ok({"neg_risk": False})
+        if path == "/balance-allowance/update":
+            tok = q.get("token_id") or q.get("asset_id")
+            key = "USDC" if q.get("asset_type") == "COLLATERAL" else tok
+            self.cache[key] = self.bal.get(key, 0.0)
+            return ok({})
         if path == "/balance-allowance":
             tok = q.get("token_id") or q.get("asset_id")
             key = "USDC" if q.get("asset_type") == "COLLATERAL" else tok
-            return ok({"balance": str(int(round(self.bal.get(key, 0.0) * E6))),
+            val = self.cache.get(key, 0.0) if self.stale_cache else self.bal.get(key, 0.0)
+            return ok({"balance": str(int(round(val * E6))),
                        "allowances": {"0xE111180000d2663C0091e4f400237545B87B996B": str(10 ** 30)}})
         if path == "/order" and method == "POST":
             return ok(self._post_order(body))

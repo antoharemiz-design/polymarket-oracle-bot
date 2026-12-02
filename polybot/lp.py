@@ -1388,18 +1388,21 @@ class LiveExec:
 
     in_book = True
 
-    def __init__(self, client, log=print):
+    def __init__(self, client, log=print, wallet=None):
         self.c, self.log = client, log
+        self.wallet = wallet              # the funder (proxy) address: data-api positions of the whole wallet
         self.ours = {}                    # order id -> [cond, side, price, size, matched]
         self.seen = set()
         self.since = str(int(time.time()))
+        self.last_reject = None           # phase 8: the exchange's reason of the last refused order (an error)
 
     @classmethod
     async def create(cls, private_key, wallet, relayer_key, relayer_address, log=print):
         from polymarket import AsyncSecureClient
         from polymarket.auth import RelayerApiKey
         api_key = RelayerApiKey(key=relayer_key, address=relayer_address) if relayer_key and relayer_address else None
-        return cls(await AsyncSecureClient.create(private_key=private_key, wallet=wallet or None, api_key=api_key), log)
+        return cls(await AsyncSecureClient.create(private_key=private_key, wallet=wallet or None, api_key=api_key), log,
+                   wallet=wallet or None)
 
     async def place(self, m, side, price, size, sell=False):
         """Post-only limit order. side "bid" = BUY YES at price, "ask" = BUY NO at 1 - price; with sell=True the side
@@ -1414,6 +1417,7 @@ class LiveExec:
         except Exception as e:
             if type(e).__name__ == "RequestRejectedError" and getattr(e, "status", 500) < 500:
                 self.log(f"place rejected: {e!r:.200}")      # refused by the exchange (e.g. not enough balance)
+                self.last_reject = f"{e!r:.200}"
                 return None
             self.log(f"place failed with unknown outcome: {e!r}; cancelling every order in the market")
             await self._cancel_market(m["cond"])
@@ -1422,6 +1426,7 @@ class LiveExec:
             self.ours[r.order_id] = [m["cond"], side, price, float(size), 0.0, bool(sell)]
             return r.order_id
         self.log(f"place rejected: {getattr(r, 'code', r)}")
+        self.last_reject = str(getattr(r, "code", r))[:200]
         return None
 
     async def _cancel_market(self, cond):
@@ -1470,18 +1475,55 @@ class LiveExec:
             self.log(f"trade list failed: {e!r}")
         return out
 
-    async def collateral(self):
-        """USDC of the wallet (on-chain balance; resting orders do not lock it on chain)."""
+    async def refresh(self, asset_type, token_id=None):
+        """Refresh the exchange's balance of an asset. The CLOB answers /balance-allowance from a cache that our maker
+        fills do not update (2 Dec live: the token balances lagged, the wallet read $17 low while the website showed
+        no loss, and a sale of 20 tokens met a cached 17.52); /balance-allowance/update refreshes it.
+        polymarket-client 0.18 calls it only after a refused order, so this uses its request builder."""
+        try:
+            from polymarket._internal.actions import account as acc
+            from polymarket._internal.wallet import signature_type_for
+            ctx = self.c._ctx
+            path, params = acc.build_update_balance_allowance_request(asset_type=asset_type, token_id=token_id,
+                                                                      signature_type=signature_type_for(ctx.wallet_type))
+            await ctx.secure_clob.get_bytes(path, params=params)
+            return True
+        except Exception as e:                          # the read goes on with the cached value; logged once
+            if not getattr(self, "_refresh_warned", False):
+                self._refresh_warned = True
+                self.log(f"balance refresh failed (cached balances are read): {e!r:.200}")
+            return False
+
+    async def collateral(self, fresh=False):
+        """USDC of the wallet (on-chain balance; resting orders do not lock it on chain); fresh: refreshed first."""
+        if fresh:
+            await self.refresh("COLLATERAL")
         b = await self.c.get_balance_allowance(asset_type="COLLATERAL")
         return b.balance / 1e6
 
-    async def balances(self, m):
-        """On-chain shares (YES, NO) held by the wallet in market m."""
+    async def balances(self, m, fresh=False):
+        """On-chain shares (YES, NO) held by the wallet in market m; fresh: the exchange's cache refreshed first."""
         out = []
         for tok in (m["yes"], m["no"]):
+            if fresh:
+                await self.refresh("CONDITIONAL", tok)
             b = await self.c.get_balance_allowance(asset_type="CONDITIONAL", token_id=tok)
             out.append(b.balance / 1e6)
         return tuple(out)
+
+    async def positions_value(self):
+        """Value of every position of the wallet at Polymarket's current prices (data-api /positions: what the
+        website's portfolio shows, also tokens of markets the bot no longer tracks), or None (no wallet address,
+        or the call failed)."""
+        if not self.wallet:
+            return None
+        try:
+            rows = await asyncio.to_thread(_req, f"{DATA}/positions?" + urllib.parse.urlencode(
+                {"user": self.wallet, "sizeThreshold": 0, "limit": 500}))
+            return sum(float(r.get("currentValue") or 0.0) for r in rows or [])
+        except Exception as e:
+            self.log(f"positions read failed: {e!r:.200}")
+            return None
 
     MIN_TAKE_USD = 1.0                    # the exchange's minimum spend of a marketable BUY order
 
@@ -1522,7 +1564,7 @@ class LiveExec:
             floor = max(floor, math.ceil(low / tick - 1e-9) * tick)
         dec = max(2, len(f"{tick:.6f}".rstrip("0").split(".")[1]))
         try:
-            before = await self.balances(m)
+            before = await self.balances(m, fresh=True)
             shares = math.floor(min(size, before[k]) * 100 + 1e-9) / 100
             if shares < 1e-9:
                 self.log(f"taker close skipped: the wallet holds {before[k]:.2f} of the token to sell")
@@ -1549,7 +1591,7 @@ class LiveExec:
         while time.time() - t0 < wait_s:                     # wait for the settlement, so the balances agree
             await asyncio.sleep(1.0)
             try:
-                after = await self.balances(m)
+                after = await self.balances(m, fresh=True)
             except Exception:
                 continue
             got = before[k] - after[k]
@@ -1588,7 +1630,7 @@ class LiveExec:
             top = min(top, math.floor(high * 100 + 1e-9) / 100)
         amount = max(self.MIN_TAKE_USD, int(size * pay * 100 + 1e-6) / 100)
         try:
-            before = await self.balances(m)
+            before = await self.balances(m, fresh=True)
             r = await self.c.place_market_order(token_id=token, side="BUY", amount=f"{amount:.2f}",
                                                 max_price=f"{top:.2f}", order_type="FAK")
         except Exception as e:
@@ -1611,7 +1653,7 @@ class LiveExec:
         while time.time() - t0 < wait_s:              # wait for the settlement, so the merge finds the shares
             await asyncio.sleep(1.0)
             try:
-                after = await self.balances(m)
+                after = await self.balances(m, fresh=True)
             except Exception:
                 continue
             got = (after[1] - before[1]) if side == "ask" else (after[0] - before[0])
@@ -1630,10 +1672,10 @@ class LiveExec:
         """YES + NO pairs back into USDC through the relayer (polymarket-client needs a relayer or builder API key for
         it: without one every merge fails, 26 Nov). Returns the pairs merged (the wallet change), 0.0 on failure."""
         try:
-            before = await self.balances(m)
+            before = await self.balances(m, fresh=True)
             h = await self.c.merge_positions(condition_id=m["cond"], amount="max")
             await h.wait()
-            after = await self.balances(m)
+            after = await self.balances(m, fresh=True)
             done = max(0.0, min(before[0] - after[0], before[1] - after[1]))
             if done <= 1e-9:
                 self.log(f"merge failed: the transaction left the balances unchanged ({before} -> {after})")
@@ -1730,6 +1772,7 @@ class MarketState:
         self.marks = []                                 # phase 6: (ts, mid) of the narrow books, the last hour
         self.wait = None                                # phase 6: why the last taker close could not fill (kind, ts)
         self.inflight = {}                              # phase 8: cancelled order id -> [side, size left, cancel ts]
+        self.last_fill = -1e18                          # phase 8: when the last fill was booked (the wallet may lag it)
         self.fair = None                                # H11: (ts, fair value, fair - mid) at the last step
         self.book = None                                # (bids, asks) of the other orders at the last step
         try:
@@ -1975,13 +2018,32 @@ class LPTest:
             return
         for cond, s in self.st.items():
             try:
-                yes, no = await self.ex.balances(s.m)
+                yes, no = await self._balances(s.m)
             except Exception as e:
                 self.log(f"balance read failed for {cond[:10]}: {e!r}")
                 continue
-            if abs(yes - s.yes) > 0.01 or abs(no - s.no) > 0.01:
-                self.j.write("reconcile", mkt=cond, tracked=[s.yes, s.no], chain=[yes, no])
-                s.yes, s.no = yes, no
+            self._adopt(s, yes, no)
+
+    async def _balances(self, m):
+        """Live wallet shares of market m, the exchange's cache refreshed first (phase 8, 2 Dec)."""
+        try:
+            return await self.ex.balances(m, fresh=True)
+        except TypeError:                                # an executor without the refresh (tests, research)
+            return await self.ex.balances(m)
+
+    ADOPT_AFTER_FILL_S = 60.0
+
+    def _adopt(self, s, yes, no, why="wallet"):
+        """Phase 8: the tracked YES / NO become the wallet's (2 Dec live: the fills counted 18 and 20 tokens, the
+        wallet held 17.52 and 19.75, and the sale of the tracked amount was refused). Not within a minute of a
+        fill: the trade list can be ahead of the wallet's settlement."""
+        if self.clock() - s.last_fill < self.ADOPT_AFTER_FILL_S:
+            return
+        if abs(yes - s.yes) > 0.01 or abs(no - s.no) > 0.01:
+            self.j.write("reconcile", mkt=s.m["cond"], tracked=[s.yes, s.no], chain=[yes, no], why=why)
+            s.yes, s.no = yes, no
+            if abs(s.pos()) < self.cfg.dust_shares and self.cfg.inv_fifo:
+                s.lots = []
 
     def apply_fill(self, f):
         s = self.st[f["mkt"]]
@@ -1992,6 +2054,7 @@ class LPTest:
         s.lot_update(f["ts"], f["size"] if f["side"] == "bid" else -f["size"])
         if f["order"] in s.inflight:                    # phase 8: a cancelled order filled after all
             s.inflight[f["order"]][1] -= f["size"]
+        s.last_fill = self.clock()
         grows = (f["side"] == "bid") == (s.pos() > 0)
         if self.cfg.fill_cooldown_s > 0 and grows:      # an informed sweep: do not stand in its way again at once
             s.cool[f["side"]] = f["ts"] + self.cfg.fill_cooldown_s
@@ -2408,7 +2471,23 @@ class LPTest:
                         worst = (s.pos() + ib if side == "bid" else -s.pos() + ia) + size[side]   # and this one
                         if worst > self.cfg.pos_hard_mult * s.m["N"] + 1e-9:                    # fill: wait
                             continue
+                    if sell[side] and getattr(self.ex, "in_book", False) and hasattr(self.ex, "balances"):
+                        try:                               # phase 8 (2 Dec live): sell what the wallet holds
+                            yes, no = await self._balances(s.m)
+                        except Exception as e:
+                            self.log(f"balance read failed before a sale: {e!r:.150}")
+                            continue
+                        self._adopt(s, yes, no, "before a sale")
+                        held = min(s.yes, yes) if side == "ask" else min(s.no, no)   # never more than the wallet
+                        size[side] = min(size[side], math.floor(held * 100 + 1e-9) / 100)
+                        if size[side] < self.cfg.dust_shares:
+                            continue
                     oid = await self.ex.place(s.m, side, want[side], size[side], **({"sell": True} if sell[side] else {}))
+                    if not oid and getattr(self.ex, "last_reject", None):   # phase 8: a refused order is an error
+                        self.errors += 1
+                        self.j.write("error", error=f"place rejected ({side} {size[side]:.2f} at {want[side]}): "
+                                                    f"{self.ex.last_reject}"[:300], mkt=cond)
+                        self.ex.last_reject = None
                     if oid:
                         s.orders[side] = (oid, want[side], now, size[side], sell[side])
                         self.j.write("place", mkt=cond, side=side, price=want[side], size=size[side])
@@ -2512,18 +2591,30 @@ class LPTest:
         if hasattr(self.ex, "collateral") and now - self.last_equity >= every:
             self.last_equity = now                      # the real result of a live run: rewards paid, fees and all
             try:
-                cash = await self.ex.collateral()
+                try:
+                    cash = await self.ex.collateral(fresh=True)   # phase 8: the exchange's cache refreshed first
+                except TypeError:
+                    cash = await self.ex.collateral()
                 pos = 0.0
                 for x in self.st.values():
                     mk = x.mark if x.mark is not None else x.mid    # phase 6: the narrow-book mark
                     if mk is None:
                         continue
-                    y, n = (await self.ex.balances(x.m)) if self.cfg.equity_stop and hasattr(self.ex, "balances") else (x.yes, x.no)
+                    if self.cfg.equity_stop and hasattr(self.ex, "balances"):
+                        y, n = await self._balances(x.m)
+                        self._adopt(x, y, n)                       # phase 8: the tracked position follows the wallet
+                    else:
+                        y, n = x.yes, x.no
                     pos += y * mk + n * (1 - mk)
-                eq = cash + pos
+                # phase 8: every position of the wallet (data-api, as the website shows: also tokens of markets the
+                # bot no longer tracks); the bot's own markets are a floor, so a failed or late read cannot stop it
+                pv = await self.ex.positions_value() if hasattr(self.ex, "positions_value") else None
+                held = max(pos, pv) if pv is not None else pos
+                eq = cash + held
                 if self.equity0 is None:
                     self.equity0 = eq
-                self.j.write("equity", collateral=round(cash, 6), positions_usd=round(pos, 6), equity=round(eq, 6))
+                self.j.write("equity", collateral=round(cash, 6), positions_usd=round(held, 6), equity=round(eq, 6),
+                             positions_bot=round(pos, 6), positions_wallet=None if pv is None else round(pv, 6))
                 if self.cfg.equity_stop and eq - self.equity0 <= -self.cfg.stop_loss_usd and not self.stopped:
                     await self._stop(f"equity_stop {eq - self.equity0:.2f}", self.pnl(),
                                      f"wallet equity {eq:.2f} vs {self.equity0:.2f} at the start", now, self.cfg.stop_loss_usd)
@@ -2935,13 +3026,13 @@ async def sell_round_trip(ex, m, bids, asks, out=print, books_fn=None, size=5.0,
     if not r or r.get("size", 0.0) <= 1e-9:
         out(f"   !! the market BUY did not fill: {r}")
         return False
-    held = (await ex.balances(m))[0]
+    held = (await ex.balances(m, fresh=True))[0]
     out(f"   bought {r['size']:.2f} YES at {r['price']:.3f}; the wallet holds {held:.2f}")
     bk = (await asyncio.to_thread(books_fn or books, [m["yes"]])).get(m["yes"])
     b2, a2 = (bk[0], bk[1]) if bk else (bids, asks)
     mid = (b2[0][0] + a2[0][0]) / 2 if b2 and a2 else bids[0][0]
     r2 = await ex.take(m, "ask", held, b2, a2, sell=True, limit=round(mid - floor, 6))
-    left = (await ex.balances(m))[0]
+    left = (await ex.balances(m, fresh=True))[0]
     if not r2 or r2.get("size", 0.0) <= 1e-9 or left >= 1.0:
         out(f"   !! the taker close did not sell the shares: {r2}; the wallet holds {left:.2f} YES")
         return False
