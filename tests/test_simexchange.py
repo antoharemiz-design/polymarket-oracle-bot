@@ -121,6 +121,18 @@ class SimExchangeTest(unittest.TestCase):
         self.assertIn(("GET", "clob.polymarket.com", "/balance-allowance/update"),
                       [(r[0], r[1], r[2]) for r in sim.requests])
 
+    def test_v2_tokens_read_as_conditional_v2(self):
+        # 2 Dec live: the weather markets of 4 Dec use protocol v2 position ids; read as CONDITIONAL they hold nothing
+        async def body(sim, ex, m):
+            sim.bal[sim.yes] = 17.52
+            raw = await ex.c.get_balance_allowance(asset_type="CONDITIONAL", token_id=sim.yes)
+            return raw.balance / 1e6, await ex.balances(m), await ex.balances(m, fresh=True)
+        sim, (raw, plain, fresh), log = self.run_with(body, v2=True)
+        self.assertEqual(raw, 0.0)                           # what the bot read before
+        self.assertEqual(lp.LiveExec.asset_type(sim.yes), "CONDITIONAL-V2")
+        self.assertEqual(plain, (17.52, 0.0))
+        self.assertEqual(fresh, (17.52, 0.0))
+
     def test_taker_close_of_a_long_no(self):
         async def body(sim, ex, m):
             await ex.place(m, "ask", 0.52, 20.0)            # BUY NO at 0.48

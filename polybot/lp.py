@@ -1475,6 +1475,18 @@ class LiveExec:
             self.log(f"trade list failed: {e!r}")
         return out
 
+    @staticmethod
+    def asset_type(token):
+        """The exchange's asset type of a token: weather markets created from 2 Dec use protocol v2 position ids,
+        whose balance is read only as CONDITIONAL-V2 (as CONDITIONAL it reads 0: 2 Dec live, the wallet read the
+        tokens bought as nothing, a false $30 stop, and a reconcile that wiped the tracked positions). The same test
+        polymarket-client uses for its own order checks."""
+        try:
+            from polymarket._internal.protocol import is_v2_position_id
+            return "CONDITIONAL-V2" if is_v2_position_id(str(token)) else "CONDITIONAL"
+        except Exception:
+            return "CONDITIONAL"
+
     async def refresh(self, asset_type, token_id=None):
         """Refresh the exchange's balance of an asset. The CLOB answers /balance-allowance from a cache that our maker
         fills do not update (2 Dec live: the token balances lagged, the wallet read $17 low while the website showed
@@ -1505,9 +1517,10 @@ class LiveExec:
         """On-chain shares (YES, NO) held by the wallet in market m; fresh: the exchange's cache refreshed first."""
         out = []
         for tok in (m["yes"], m["no"]):
+            kind = self.asset_type(tok)
             if fresh:
-                await self.refresh("CONDITIONAL", tok)
-            b = await self.c.get_balance_allowance(asset_type="CONDITIONAL", token_id=tok)
+                await self.refresh(kind, tok)
+            b = await self.c.get_balance_allowance(asset_type=kind, token_id=tok)
             out.append(b.balance / 1e6)
         return tuple(out)
 
@@ -1515,14 +1528,19 @@ class LiveExec:
         """Value of every position of the wallet at Polymarket's current prices (data-api /positions: what the
         website's portfolio shows, also tokens of markets the bot no longer tracks), or None (no wallet address,
         or the call failed)."""
-        if not self.wallet:
+        if not self.wallet or getattr(self, "_positions_off", False):
             return None
-        try:
-            rows = await asyncio.to_thread(_req, f"{DATA}/positions?" + urllib.parse.urlencode(
-                {"user": self.wallet, "sizeThreshold": 0, "limit": 500}))
-            return sum(float(r.get("currentValue") or 0.0) for r in rows or [])
+        try:                                            # /positions answers 410 since 2 Dec: /v2/positions
+            d = await asyncio.to_thread(_req, f"{DATA}/v2/positions?" + urllib.parse.urlencode(
+                {"user": self.wallet, "limit": 500}))
+            rows = d.get("data") if isinstance(d, dict) else d
+            return sum(float(r.get("current_value") or r.get("currentValue") or 0.0) for r in rows or [])
         except Exception as e:
-            self.log(f"positions read failed: {e!r:.200}")
+            if not getattr(self, "_positions_warned", False):
+                self._positions_warned = True
+                self.log(f"positions read failed (the bot's markets are counted alone): {e!r:.200}")
+            if "410" in repr(e) or "404" in repr(e):
+                self._positions_off = True
             return None
 
     MIN_TAKE_USD = 1.0                    # the exchange's minimum spend of a marketable BUY order
@@ -1998,6 +2016,15 @@ class LPTest:
                 if self.equity0 is None:
                     self.equity0 = e.get("equity")
                 continue
+            if ev == "stop":                            # a stop survives a restart (2 Dec live: a restart forgot it)
+                self.stopped = e.get("reason") or "stop"
+                continue
+            if ev == "liquidate":
+                self.liquidating = e["ts"]
+                continue
+            if ev == "liquidated":
+                self.liquidating = None
+                continue
             s = self.st.get(e.get("mkt"))
             if s is None:
                 continue
@@ -2036,8 +2063,16 @@ class LPTest:
     def _adopt(self, s, yes, no, why="wallet"):
         """Phase 8: the tracked YES / NO become the wallet's (2 Dec live: the fills counted 18 and 20 tokens, the
         wallet held 17.52 and 19.75, and the sale of the tracked amount was refused). Not within a minute of a
-        fill: the trade list can be ahead of the wallet's settlement."""
+        fill: the trade list can be ahead of the wallet's settlement. The wallet below the tracked position by
+        more than 1 contract and 10% is an error (a broken read must not wipe a position) and the tracked position
+        stays; more in the wallet (a fill never seen, tokens held before the run) is adopted."""
         if self.clock() - s.last_fill < self.ADOPT_AFTER_FILL_S:
+            return
+        far = lambda w, t: t - w > max(1.0, 0.1 * abs(t))   # the wallet well below the tracked position
+        if far(yes, s.yes) or far(no, s.no):            # a broken read must not wipe a position (2 Dec live: the
+            self.errors += 1                            # v2 tokens read 0): an error, the tracked position kept
+            self.j.write("error", error=f"wallet and tracked position differ ({why}): tracked {s.yes:.2f} / "
+                                        f"{s.no:.2f}, wallet {yes:.2f} / {no:.2f}; not adopted", mkt=s.m["cond"])
             return
         if abs(yes - s.yes) > 0.01 or abs(no - s.no) > 0.01:
             self.j.write("reconcile", mkt=s.m["cond"], tracked=[s.yes, s.no], chain=[yes, no], why=why)
@@ -3070,7 +3105,10 @@ async def live_check(cfg, out=print):
                      key=lambda c: -rw[c]["rate"])[:40]
         gm = await asyncio.to_thread(gamma_markets, top)
         pick = None
-        for c in top:
+        # phase 8 (2 Dec live): a market with protocol v2 tokens first, so the round trip also tests their balances
+        order = sorted(top, key=lambda c: LiveExec.asset_type(
+            meta_of(gm[c]).get("token") if gm.get(c) else "") != "CONDITIONAL-V2")
+        for c in order:
             g = gm.get(c)
             if not g or not g.get("active") or g.get("closed") or not g.get("acceptingOrders") or g.get("gameStartTime"):
                 continue
@@ -3085,7 +3123,8 @@ async def live_check(cfg, out=print):
         cond, m, g, (bids, asks, tick) = pick
         size = max(5.0, float(g.get("orderMinSize") or 5.0))
         price = round(max(tick, bids[0][0] - 10 * tick), 4)
-        out(f"2. order test on \"{(g.get('question') or cond)[:60]}\": best bid {bids[0][0]}, our post-only BUY YES "
+        out(f"2. order test on \"{(g.get('question') or cond)[:60]}\" ({LiveExec.asset_type(m['token'])} tokens): "
+            f"best bid {bids[0][0]}, our post-only BUY YES "
             f"{size:g} at {price} (${size * price:.2f} would be spent only if it filled)")
         oid = await ex.place({"cond": cond, "yes": m["token"], "no": m["no"]}, "bid", price, size)
         if not oid:
