@@ -2074,3 +2074,57 @@ class Phase8Test(unittest.TestCase):
         md = "\n".join(service._live_lines(ev))
         self.assertIn("Live: деньги (фаза 8)", md)
         self.assertIn("**0.80**", md)
+
+
+class Phase8StopTest(unittest.TestCase):
+    """Phase 8 (user, 2 Dec): the $30 stop is on the wallet (real money, rewards included once paid); the
+    mark-to-market without the rewards stops at $45, so the strategy's trading loss alone (paid back by the rewards)
+    does not stop a live run before the rewards arrive."""
+
+    def make(self, ex):
+        self.clock = Clock(NOW)
+        cfg = lp.phase8_config(lp_dir=tempfile.mkdtemp(), poll_s=0.0, sample_s=0.0, equity_every_s=60.0)
+        t = lp.LPTest(cfg, ex, lp.Journal(os.path.join(tempfile.mkdtemp(), "j.jsonl")), [mk("C1", q=Phase7Test.IN, event="EP17")],
+                      log=lambda *a: None, clock=self.clock,
+                      books_fn=lambda toks: {x: ([(0.48, 100.0)], [(0.52, 100.0)], 0.01) for x in toks})
+        return t
+
+    def step(self, t, dt=0.0):
+        self.clock.t += dt
+        asyncio.run(t.step(self.clock.t, {"C1": {"v": 4.5, "min": 20.0, "rate": 10.0}}))
+
+    def test_preset(self):
+        c = lp.phase8_config(lp_dir=tempfile.mkdtemp())
+        self.assertEqual((c.stop_loss_usd, c.mtm_stop_usd, c.equity_stop), (30.0, 45.0, 1))
+        self.assertEqual(lp.phase7_config(lp_dir=tempfile.mkdtemp()).mtm_stop_usd, 0.0)   # earlier phases unchanged
+
+    def test_mark_to_market_stops_at_45(self):
+        t = self.make(FakeEx())                             # paper: no wallet
+        self.step(t)
+        t.closed_pnl = -35.0                                # a trading loss beyond $30 but within $45: no stop
+        self.step(t, 1)
+        self.assertIsNone(t.stopped)
+        t.closed_pnl = -46.0
+        self.step(t, 1)
+        self.assertTrue(t.stopped.startswith("stop_loss"))
+
+    def test_wallet_stops_at_30(self):
+        class Ex(FakeEx):
+            cash = 197.0
+
+            async def collateral(self):
+                return self.cash
+
+            async def balances(self, m):
+                return (0.0, 0.0)
+        ex = Ex()
+        t = self.make(ex)
+        self.step(t)
+        self.assertEqual(t.equity0, 197.0)
+        t.closed_pnl = -40.0                                # the trading loss without the rewards: $40
+        ex.cash = 197.0 - 40.0 + 25.0                       # the wallet got $25 of rewards: down $15
+        self.step(t, 61)
+        self.assertIsNone(t.stopped)                        # a live run that pays its way goes on
+        ex.cash = 166.0                                     # the wallet down $31: stop
+        self.step(t, 61)
+        self.assertTrue(t.stopped.startswith("equity_stop"))
