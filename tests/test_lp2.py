@@ -1196,7 +1196,7 @@ class LiveTakeTest(unittest.TestCase):
         c = self.client(types.SimpleNamespace(ok=True, taking_amount="20", making_amount="10.6"), fill=20.0)
         ex = lp.LiveExec.__new__(lp.LiveExec)
         ex.c, ex.log, ex.MIN_TAKE_USD = c, (lambda *_: None), 1.0
-        ex.balances = lambda m: asyncio.sleep(0, (c.bal["YC1"], c.bal["NC1"]))
+        ex.balances = lambda m, fresh=False: asyncio.sleep(0, (c.bal["YC1"], c.bal["NC1"]))
         r = asyncio.run(ex.take(mk("C1"), "ask", 20.0, [(0.47, 50.0)], [(0.49, 50.0)], wait_s=1.5, limit=0.40))
         self.assertEqual(c.sent[-1]["max_price"], "0.55")   # NO at most 1 - 0.47 + 0.02, under the cap 1 - 0.40
         r = asyncio.run(ex.take(mk("C1"), "ask", 20.0, [(0.47, 50.0)], [(0.49, 50.0)], wait_s=1.5, limit=0.50))
@@ -2128,3 +2128,111 @@ class Phase8StopTest(unittest.TestCase):
         ex.cash = 166.0                                     # the wallet down $31: stop
         self.step(t, 61)
         self.assertTrue(t.stopped.startswith("equity_stop"))
+
+
+class Phase8WalletTest(unittest.TestCase):
+    """2 Dec live: the exchange's cached token balances lagged the maker fills, so the wallet read $17 low (the
+    website showed no loss) and a sale of the tracked 18 / 20 tokens met 17.52 / 19.75 in the wallet and was refused.
+    Now the cache is refreshed before every read, the wallet counts every position (data-api, the bot's markets as
+    a floor), the tracked position follows the wallet, a sale never asks for more than the wallet holds, and a
+    refused order is an error."""
+
+    class Ex(FakeEx):
+        in_book = True
+
+        def __init__(self):
+            super().__init__()
+            self.cash, self.wallet_tokens, self.cached, self.pv = 197.74, {}, {}, None
+            self.placed, self.reject = [], None
+
+        async def collateral(self, fresh=False):
+            return self.cash
+
+        async def balances(self, m, fresh=False):
+            src = self.wallet_tokens if fresh else self.cached
+            return tuple(src.get(t, 0.0) for t in (m["yes"], m["no"]))
+
+        async def positions_value(self):
+            return self.pv
+
+        async def place(self, m, side, price, size, sell=False):
+            self.placed.append((side, price, size, sell))
+            if self.reject:
+                self.last_reject = self.reject
+                return None
+            return await super().place(m, side, price, size, sell=sell)
+
+    def make(self):
+        self.clock = Clock(NOW)
+        self.ex = self.Ex()
+        self.tmp = tempfile.mkdtemp()
+        self.j = lp.Journal(os.path.join(self.tmp, "live.jsonl"), clock=self.clock)
+        cfg = lp.phase8_config(lp_dir=self.tmp, poll_s=0.0, sample_s=0.0, equity_every_s=60.0, fill_cooldown_s=0.0,
+                               vol_risk_usd=0.0)
+        return lp.LPTest(cfg, self.ex, self.j, [mk("C1", q=Phase7Test.IN, event="EP17")], log=lambda *a: None,
+                         clock=self.clock, books_fn=lambda toks: {x: ([(0.48, 100.0)], [(0.52, 100.0)], 0.01) for x in toks})
+
+    def step(self, t, dt=0.0):
+        self.clock.t += dt
+        asyncio.run(t.step(self.clock.t, {"C1": {"v": 4.5, "min": 20.0, "rate": 10.0}}))
+
+    def fill(self, t, size=20.0):
+        oid = t.st["C1"].orders["bid"][0]
+        self.ex.inject = [{"order": oid, "mkt": "C1", "side": "bid", "price": 0.48, "size": size, "ts": self.clock.t, "done": True}]
+        self.ex.cash -= 0.48 * 19.75
+        self.ex.wallet_tokens = {"YC1": 19.75}            # the wallet got 19.75 of the 20 the trade list reported
+        self.step(t, 1)
+
+    def test_wallet_counts_the_tokens(self):
+        t = self.make()
+        self.step(t)
+        self.assertAlmostEqual(t.equity0, 197.74)
+        self.fill(t)
+        self.step(t, 61)
+        eq = [e for e in journal_events(self.j) if e["event"] == "equity"][-1]
+        # cash 188.26 + 19.75 tokens at mid 0.50: no phantom loss (the cached balance alone said 0 tokens)
+        self.assertAlmostEqual(eq["equity"], 197.74 - 0.48 * 19.75 + 19.75 * 0.50, places=4)
+        self.assertGreater(eq["equity"], 197.0)
+        self.assertIsNone(t.stopped)
+
+    def test_whole_wallet_value_with_the_bots_markets_as_floor(self):
+        t = self.make()
+        self.step(t)
+        self.fill(t)
+        self.ex.pv = 25.0                                    # data-api: more (a token of a market no longer tracked)
+        self.step(t, 61)
+        self.assertAlmostEqual([e for e in journal_events(self.j) if e["event"] == "equity"][-1]["positions_usd"], 25.0)
+        self.ex.pv = 0.0                                     # data-api late or wrong: the bot's markets as a floor
+        self.step(t, 61)
+        eq = [e for e in journal_events(self.j) if e["event"] == "equity"][-1]
+        self.assertAlmostEqual(eq["positions_usd"], 19.75 * 0.50, places=4)
+        self.assertEqual(eq["positions_wallet"], 0.0)
+
+    def test_sale_follows_the_wallet(self):
+        t = self.make()
+        self.step(t)
+        self.fill(t)
+        self.assertAlmostEqual(t.st["C1"].yes, 20.0)        # the trade list's count
+        self.step(t, 3601)                                   # an hour later: the reducing side sells what is held
+        sells = [p for p in self.ex.placed if p[3]]
+        self.assertTrue(sells)
+        self.assertAlmostEqual(sells[-1][2], 19.75)          # not 20: the wallet holds 19.75
+        self.assertAlmostEqual(t.st["C1"].yes, 19.75)        # the tracked position follows the wallet
+        rec = [e for e in journal_events(self.j) if e["event"] == "reconcile"]
+        self.assertEqual(rec[0]["chain"], [19.75, 0.0])
+
+    def test_no_adoption_right_after_a_fill(self):
+        t = self.make()
+        self.step(t)
+        self.fill(t)
+        self.ex.wallet_tokens = {}                           # the wallet has not settled the fill yet
+        t._adopt(t.st["C1"], 0.0, 0.0)
+        self.assertAlmostEqual(t.st["C1"].yes, 20.0)        # within a minute of the fill: kept
+
+    def test_refused_order_is_an_error(self):
+        t = self.make()
+        self.ex.reject = "RequestRejectedError('not enough balance / allowance')"
+        self.step(t)
+        self.assertGreaterEqual(t.errors, 1)
+        err = [e for e in journal_events(self.j) if e["event"] == "error"]
+        self.assertIn("place rejected", err[0]["error"])
