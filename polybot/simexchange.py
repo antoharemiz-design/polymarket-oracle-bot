@@ -32,9 +32,13 @@ E6 = 10 ** 6
 
 class SimExchange:
     def __init__(self, cond=None, tick=0.01, bids=((0.48, 500.0), (0.47, 500.0)), asks=((0.52, 500.0), (0.53, 500.0)),
-                 usdc=300.0, relayer=True, clock=time.time, stale_cache=False):
+                 usdc=300.0, relayer=True, clock=time.time, stale_cache=False, v2=False):
         self.cond = cond or "0x" + "ab" * 32
         self.yes, self.no = "1" + "1" * 70, "2" + "2" * 70
+        if v2:                                       # protocol v2 position ids (a Busan market of 4 Dec): their
+            self.yes = "984699776824988492576382169462733414702841603064563999694974669223387725824"   # balance
+            self.no = "984699776824988492576382169462733414702841603064563999694974669223387725825"    # is CONDITIONAL-V2
+        self.v2 = v2
         self.tick = tick
         self.book = {self.yes: {"BUY": [list(x) for x in bids], "SELL": [list(x) for x in asks]}}
         self.book[self.no] = {"BUY": [[round(1 - p, 6), z] for p, z in asks], "SELL": [[round(1 - p, 6), z] for p, z in bids]}
@@ -181,6 +185,8 @@ class SimExchange:
             tok = q.get("token_id") or q.get("asset_id")
             key = "USDC" if q.get("asset_type") == "COLLATERAL" else tok
             val = self.cache.get(key, 0.0) if self.stale_cache else self.bal.get(key, 0.0)
+            if self.v2 and q.get("asset_type") == "CONDITIONAL":
+                val = 0.0                            # a v2 token read as CONDITIONAL: nothing (the live 2 Dec read)
             return ok({"balance": str(int(round(val * E6))),
                        "allowances": {"0xE111180000d2663C0091e4f400237545B87B996B": str(10 ** 30)}})
         if path == "/order" and method == "POST":

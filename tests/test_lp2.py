@@ -2236,3 +2236,75 @@ class Phase8WalletTest(unittest.TestCase):
         self.assertGreaterEqual(t.errors, 1)
         err = [e for e in journal_events(self.j) if e["event"] == "error"]
         self.assertIn("place rejected", err[0]["error"])
+
+
+class Phase8V2Test(unittest.TestCase):
+    """2 Dec live, second incident: the tokens of the new weather markets (protocol v2) read 0, the restart's
+    reconcile wiped the tracked positions (false market-loss blocks) and the wallet stop fired again; a restart
+    had forgotten the first stop. Now: v2 asset type, no wipe from a read below the tracked position, a stop that
+    survives a restart, data-api /v2/positions."""
+
+    def test_asset_type(self):
+        self.assertEqual(lp.LiveExec.asset_type("1" + "1" * 70), "CONDITIONAL")
+        v2 = "984699776824988492576382169462733414702841603064563999694974669223387725824"
+        try:
+            import polymarket  # noqa: F401
+            self.assertEqual(lp.LiveExec.asset_type(v2), "CONDITIONAL-V2")
+        except ImportError:
+            self.assertEqual(lp.LiveExec.asset_type(v2), "CONDITIONAL")   # no SDK: the old answer
+
+    def make(self):
+        w = Phase8WalletTest()
+        t = w.make()
+        w.step(t)
+        w.fill(t)
+        self.w = w
+        return t
+
+    def test_a_low_read_does_not_wipe_the_position(self):
+        t = self.make()
+        self.w.clock.t += 120
+        t._adopt(t.st["C1"], 0.0, 0.0)                     # the broken read of 2 Dec
+        self.assertAlmostEqual(t.st["C1"].yes, 20.0)        # kept
+        err = [e for e in journal_events(self.w.j) if e["event"] == "error"]
+        self.assertIn("not adopted", err[-1]["error"])
+        t._adopt(t.st["C1"], 19.75, 0.0)                    # the small fee-like difference: adopted
+        self.assertAlmostEqual(t.st["C1"].yes, 19.75)
+        t._adopt(t.st["C1"], 25.0, 0.0)                     # more in the wallet (a fill never seen): adopted
+        self.assertAlmostEqual(t.st["C1"].yes, 25.0)
+
+    def test_a_stop_survives_a_restart(self):
+        t = self.make()
+        asyncio.run(t._stop("equity_stop -38.64", -1.0, "wallet", self.w.clock.t, 30.0))
+        self.assertTrue(t.liquidating)
+        j = self.w.j
+        ev = journal_events(j)
+        t2 = self.w.make()                                  # (a new bot, a new journal)
+        t2.restore(ev)
+        self.assertEqual(t2.stopped, "equity_stop -38.64")
+        self.assertTrue(t2.liquidating)                     # the liquidation goes on
+        j.write("liquidated", left={}, pnl=0.0)
+        t3 = self.w.make()
+        t3.restore(journal_events(j))
+        self.assertEqual((t3.stopped, t3.liquidating), ("equity_stop -38.64", None))
+
+    def test_positions_v2(self):
+        ex = lp.LiveExec.__new__(lp.LiveExec)
+        ex.wallet, ex.log = "0xabc", (lambda *a: None)
+        calls = []
+
+        def req(url, *a, **k):
+            calls.append(url)
+            return {"data": [{"current_value": 10.5}, {"current_value": 2.25}]}
+        with mock.patch.object(lp, "_req", req):
+            self.assertAlmostEqual(asyncio.run(ex.positions_value()), 12.75)
+        self.assertIn("/v2/positions?", calls[0])
+
+        def gone(url, *a, **k):
+            raise RuntimeError("HTTP Error 410: Gone")
+        ex2 = lp.LiveExec.__new__(lp.LiveExec)
+        ex2.wallet, ex2.log = "0xabc", (lambda *a: None)
+        with mock.patch.object(lp, "_req", gone):
+            self.assertIsNone(asyncio.run(ex2.positions_value()))
+            self.assertIsNone(asyncio.run(ex2.positions_value()))      # not asked again
+        self.assertTrue(ex2._positions_off)
