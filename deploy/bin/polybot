@@ -124,8 +124,11 @@ print(r[-1]["message"]["chat"]["id"] if r and "message" in r[-1] else "")' 2> /d
   new-run)
     need_root new-run
     m=$(cfg POLYBOT_MODE); m=${m:-paper}
-    [ -d "$DATA/$m" ] && mv "$DATA/$m" "$DATA/$m-archived-$(date -u +%Y%m%dT%H%M%SZ)"
-    systemctl restart polybot; echo "new $m run started; the previous one is in $DATA/$m-archived-*"
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    [ -d "$DATA/$m" ] && mv "$DATA/$m" "$DATA/$m-archived-$ts"
+    # H13 control arm (research/PREREG_H13.md): archived with the main run, so the two arms start together
+    [ -d "$DATA/$m-control" ] && mv "$DATA/$m-control" "$DATA/$m-control-archived-$ts"
+    systemctl restart polybot; echo "new $m run started; the previous one is in $DATA/$m-archived-$ts"
     ;;
   update)
     need_root update

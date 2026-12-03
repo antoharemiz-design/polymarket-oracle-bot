@@ -5,6 +5,9 @@ Runs the liquidity-rewards test of polybot/lp.py, paper mode by default. All sta
   <mode>/markets.json      the markets of the run
   <mode>/<mode>.jsonl      journal (polybot/lp.py)
   <mode>/status.json       per-minute loop status (polybot/lp.py)
+  paper-control/           H13 paper test, arm B (research/PREREG_H13.md): the phase 8 weather rules with the same
+                           queue fill model, run beside arm A in the same process; the same files as <mode>/ plus its
+                           own service_status.json
   service_status.json      heartbeat of this service, read by the health check and by status.md
   control.json             {"mode": "run" | "stop"}, written by polybot-report from polybot-reports/control.md
   health_state.json        written by the health check
@@ -36,6 +39,7 @@ import urllib.request
 from . import lp
 
 GEOBLOCK = "https://polymarket.com/api/geoblock"
+CONTROL_RUN = "paper-control"      # run directory of the control arm (H13, research/PREREG_H13.md)
 
 
 def env(name, default=""):
@@ -74,18 +78,28 @@ def _write_json(path, obj):
     os.replace(tmp, path)
 
 
+class _Prefixed(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        return f"[{self.extra['prefix']}] {msg}", kwargs
+
+
 class Service:
     def __init__(self, data=None, mode=None, clock=time.time, books_fn=None, rewards_fn=None, trades_fn=None,
-                 geoblock_fn=geoblock, gamma_fn=None):
+                 geoblock_fn=geoblock, gamma_fn=None, run_name=None, phase=None, overrides=None, log=None):
+        """run_name, phase, overrides, log: the control arm (control_arm()) runs in POLYBOT_DATA/<run_name> with
+        the given phase's settings and overrides, and logs through the main service's log with a prefix."""
         self.data = data or env("POLYBOT_DATA", "/var/lib/polybot")
         self.mode = (mode or env("POLYBOT_MODE", "paper")).lower()
         self.clock = clock
-        self.run_dir = os.path.join(self.data, self.mode)
+        self.run_name = run_name or self.mode
+        self.is_control = self.run_name != self.mode
+        self.force_phase, self.overrides = phase, dict(overrides or {})
+        self.run_dir = os.path.join(self.data, self.run_name)
         os.makedirs(self.run_dir, exist_ok=True)
         os.makedirs(os.path.join(self.data, "logs"), exist_ok=True)
         self.books_fn, self.rewards_fn, self.trades_fn, self.gamma_fn = books_fn, rewards_fn, trades_fn, gamma_fn
         self.geoblock_fn = geoblock_fn
-        self.log = self._logger()
+        self.log = log or self._logger()
         self.test = None
         self.phase, self.detail = "starting", ""
         self._sel_stop = threading.Event()
@@ -117,6 +131,25 @@ class Service:
     def save_run(self, run):
         _write_json(self.run_path(), run)
 
+    def config(self, phase=None):
+        """LPConfig of this service: LP_* environment, the phase given (else the forced phase of a control arm, else
+        LP_PHASE or 13), then the overrides of a control arm."""
+        cfg = lp.from_env(phase=phase or self.force_phase)
+        for k, v in self.overrides.items():
+            setattr(cfg, k, v)
+        cfg.lp_dir = self.run_dir
+        return cfg
+
+    def run_config(self):
+        """config() of the current run: a resumed run keeps the phase (and defaults) it started with."""
+        cfg, run = self.config(), self.load_run()
+        if run and int(run.get("phase", 1)) != cfg.phase:
+            cfg = self.config(phase=int(run.get("phase", 1)))
+        return cfg
+
+    def status_path(self):
+        return os.path.join(self.run_dir if self.is_control else self.data, "service_status.json")
+
     def control(self):
         c = _read_json(os.path.join(self.data, "control.json"), {}) or {}
         return "stop" if str(c.get("mode", "run")).lower() == "stop" else "run"
@@ -130,11 +163,14 @@ class Service:
                       run_completed=run.get("completed"))
         if self.test is not None:
             st.update(pnl=self.test.pnl(), paused=self.test.paused, stopped=self.test.stopped, errors=self.test.errors,
+                      errors_repeated=getattr(self.test, "errors_repeated", 0),
                       orders=sum(1 for s in self.test.st.values() for o in s.orders.values() if o))
         if self.mode == "live":
             st.update(geoblocked=self.geo["blocked"], country=self.geo["country"])
+        if self.is_control:
+            st.update(run_name=self.run_name)
         try:
-            _write_json(os.path.join(self.data, "service_status.json"), st)
+            _write_json(self.status_path(), st)
         except OSError as e:
             self.log.warning(f"status write failed: {e!r}")
 
@@ -217,7 +253,8 @@ class Service:
 
     def snap_store(self, cfg):
         return lp.SnapStore(cfg, log=self.log.info, clock=self.clock, rewards_fn=self.rewards_fn,
-                            books_fn=self.books_fn, gamma_fn=self.gamma_fn)
+                            books_fn=self.books_fn, gamma_fn=self.gamma_fn,
+                            **({"trades_fn": self.trades_fn} if self.trades_fn else {}))
 
     def warm_up(self, store):
         """Phase 2 warm-up (research/PREREG_PHASE2.md): a snapshot of every rewarded market's book every
@@ -255,6 +292,46 @@ class Service:
         self.write_status()
         await stop.wait()
 
+    def control_arm(self):
+        """Arm B of the H13 paper test (research/PREREG_H13.md): when the run's settings name a control phase
+        (control_phase, phase 13: 8), a second Service in POLYBOT_DATA/paper-control quotes that phase's rules with the
+        same queue fill model, in paper only. None otherwise."""
+        if self.is_control or self.mode != "paper":
+            return None
+        cfg = self.run_config()
+        if not cfg.control_phase:
+            return None
+        arm = Service(self.data, "paper", clock=self.clock, books_fn=self.books_fn, rewards_fn=self.rewards_fn,
+                      trades_fn=self.trades_fn, geoblock_fn=self.geoblock_fn, gamma_fn=self.gamma_fn,
+                      run_name=CONTROL_RUN, phase=int(cfg.control_phase),
+                      overrides={"paper_queue": 1, "control_phase": 0}, log=_Prefixed(self.log, {"prefix": "B"}))
+        if getattr(self, "fair_fn", None):
+            arm.fair_fn = self.fair_fn
+        return arm
+
+    async def run_arm(self, stop, retry_s=60.0):
+        """The control arm's loop: _main, restarted after an error (it must not stop arm A; an error of arm A
+        restarts the whole service through systemd)."""
+        status = asyncio.create_task(self._status_loop())
+        try:
+            while not stop.is_set():
+                try:
+                    await self._main(stop)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.log.error(f"control arm failed: {e!r:.300}; restart in {retry_s:.0f} s")
+                    self.phase, self.detail, self.test = "error", repr(e)[:200], None
+                    self.write_status()
+                    try:
+                        await asyncio.wait_for(stop.wait(), retry_s)
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            status.cancel()
+            self.write_status()
+
     async def run(self, stop=None):
         stop = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -264,11 +341,27 @@ class Service:
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
         status = asyncio.create_task(self._status_loop())
+        arm, tasks, arm_stop = None, [], asyncio.Event()
+        try:
+            arm = self.control_arm()
+        except Exception as e:                          # the control arm must never keep arm A from running
+            self.log.error(f"control arm not started: {e!r:.300}")
+        if arm is not None:
+            self.log.info(f"control arm: phase {arm.force_phase} in {arm.run_dir} with the queue fill model")
+
+            async def relay():
+                await stop.wait()
+                arm_stop.set()
+            tasks = [asyncio.create_task(arm.run_arm(arm_stop)), asyncio.create_task(relay())]
         try:
             await self._main(stop)
         finally:
             status.cancel()
             self.write_status()
+            if tasks:                                   # stop the arm too (arm A failed, or a stop was asked)
+                arm_stop.set()
+                tasks[1].cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _in_thread(self, fn, stop, *args):
         """Run fn in a worker thread until it returns or `stop` is set (then it is told to stop and None is returned;
@@ -285,9 +378,9 @@ class Service:
         return job.result(), True
 
     async def _main(self, stop):
-        cfg = lp.from_env()
-        cfg.lp_dir = self.run_dir
-        self.log.info(f"service start: mode {self.mode}, release {release()}, branch {env('POLYBOT_BRANCH', 'main')}")
+        cfg = self.config()
+        self.log.info(f"service start: mode {self.mode}, release {release()}, branch {env('POLYBOT_BRANCH', 'main')}"
+                      + (f", control arm {self.run_name}" if self.is_control else ""))
         if self.mode not in ("paper", "live"):
             return await self._idle(stop, "error", f"unknown POLYBOT_MODE {self.mode!r}")
         if self.mode == "live":
@@ -301,8 +394,7 @@ class Service:
                 self.save_run(run)
             return await self._idle(stop, "complete", "run finished; start a new one with: sudo polybot new-run")
         if run and int(run.get("phase", 1)) != cfg.phase:     # a run keeps the phase (and defaults) it started with
-            cfg = lp.from_env(phase=int(run.get("phase", 1)))
-            cfg.lp_dir = self.run_dir
+            cfg = self.config(phase=int(run.get("phase", 1)))
         mpath = os.path.join(self.run_dir, "markets.json")
         resumed = bool(run)
         store = None
@@ -350,7 +442,7 @@ class Service:
         cfg.test_days = (run["started"] + run["test_days"] * 86400 - now) / 86400
         if self.mode == "paper":
             ex = lp.PaperExec(**({"trades_fn": self.trades_fn} if self.trades_fn else {}), every_s=cfg.fills_every_s,
-                              lifetime=cfg.paper_lifetime)
+                              lifetime=cfg.paper_lifetime, queue=cfg.paper_queue)
         else:
             ex = await lp.LiveExec.create(env("POLYMARKET_PRIVATE_KEY"), env("FUNDER_ADDRESS"),
                                           env("POLYMARKET_RELAYER_KEY"), env("POLYMARKET_RELAYER_ADDRESS"), log=self.log.info)
@@ -417,7 +509,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -441,7 +533,7 @@ def _phase2_lines(events, now, phase=2):
             f"- выходы из рынков {r.get('exits', 0)}, закрытий тейкером {r.get('flattens', 0)} "
             f"({r.get('flatten_contracts', 0):.0f} контрактов, ${r.get('flatten_cost_usd', 0.0):.2f}), рынков завершено {r.get('retired', 0)}",
             f"- простой {fmt(r.get('downtime_h'))} ч; запусков процесса {r.get('process_starts', 0)}; ошибок {r.get('errors', 0)}", ""]
-    if phase >= 6:                                      # research/PREREG_PHASE6.md: the rules of the early window
+    if 6 <= phase < 13:                                 # research/PREREG_PHASE6.md: the rules of the early window
         cfg6 = lp.from_env(phase=phase)
         c6 = lp.phase6_check(events, cfg6)
         win = (f"до {cfg6.wx_window_end_h:g} ч" if phase >= 7 else f"{cfg6.wx_window_start_h:g}…{cfg6.wx_window_end_h:g} ч")
@@ -476,6 +568,58 @@ def _phase2_lines(events, now, phase=2):
     errs = [e for e in events if e["event"] == "error"][-5:]
     out += ["## Последние ошибки", ""] + ([f"- {time.strftime('%m-%d %H:%M', time.gmtime(e['ts']))} {e['error'][:160]}" for e in errs] or ["- нет"]) + [""]
     return out
+
+
+def _h13_lines(data, events_a, now):
+    """status.md of the H13 paper test (research/PREREG_H13.md): the criteria table over arm A (this run) and arm B
+    (POLYBOT_DATA/paper-control), and the state of arm B."""
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    cdir = os.path.join(data, CONTROL_RUN)
+    events_b = lp.load_events(cdir, "paper")
+    r = lp.h13_report(events_a, events_b)
+    ok = list(r["checks"].values())
+    mark = lambda *i: "✅" if all(ok[k] for k in i) else "❌"
+    out = ["## H13: критерии (research/PREREG_H13.md)", "",
+           ("Вердикт: идёт, A котирует " + fmt(r['hours_a'], '{:.1f}') + " ч из 72; до конца ❌ значит «пока не выполнен»"
+            if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
+           "| # | Критерий | Сейчас | Порог | |", "|---|---|---|---|---|",
+           f"| 1 | B: markout 600 с | {fmt(r['b_markout600_c'], '{:+.2f}')} ц, исполнений {r['fills_b']} | "
+           f"≤ −1.0 ц при ≥ 30 исполнениях, иначе тест недействителен | {mark(0)} |",
+           f"| 2 | A: M1 на $100 котировок в день | ${fmt(r['m1_per100'])} | ≥ $10 | {mark(1)} |",
+           f"| 3 | A: торговля на $100 в день; markout 1800 с | ${fmt(r['trade_per100'])}; {fmt(r['m30_c'], '{:+.2f}')} ц, "
+           f"исполнений {r['fills_a']} | ≥ −$5; ≥ −2 ц при ≥ 30 исполнениях | {mark(2, 3)} |",
+           f"| 4 | A: нетто (M1 + торговля) на $100 в день | **${fmt(r['net_per100'])}** | ≥ $8 | {mark(4)} |",
+           f"| 5 | A: крупнейший рынок; ошибки бота (сбои API отдельно); позиция | {fmt(r['max_share'], '{:.0%}')}; "
+           f"{r['errors_bot']} ({r['errors_net']}); {r['max_pos_n']:.1f} N | ≤ 40%; 0; ≤ 2 N | {mark(5, 6, 7)} |", ""]
+    cst = _read_json(os.path.join(cdir, "service_status.json"), {}) or {}
+    crun = _read_json(os.path.join(cdir, "run.json"), {}) or {}
+    out += ["## Ветка B (контроль: правила фазы 8 на погоде, та же модель очереди)", ""]
+    if not cst and not crun:
+        return out + ["- ещё не запускалась", ""]
+    age = now - cst["ts"] if cst.get("ts") else None
+    line = f"- состояние: {cst.get('phase', '—')}" + (f" — {cst['detail']}" if cst.get("detail") else "")
+    if age is None or age > 180:
+        line += f" (❌ статус не обновлялся {_ago(age)})"
+    if crun.get("started"):
+        el = (now - crun["started"]) / 3600
+        tot = crun["test_days"] * 24
+        line += (f"; котирует с {time.strftime('%m-%d %H:%M UTC', time.gmtime(crun['started']))}, "
+                 f"прошло {min(el, tot):.1f} ч из {tot:.0f}" + (", завершён" if crun.get("completed") else ""))
+    else:
+        ws = _read_json(os.path.join(cdir, "snaps", "state.json"), {}) or {}
+        if ws:
+            line += f"; прогрев: снимок {ws.get('window', 0)} из {ws.get('need', 0)}"
+    out.append(line)
+    if events_b:
+        b = lp.phase2(events_b, hours=72.0)
+        m60, n = lp.markout_c(events_b, 60)
+        m600, _ = lp.markout_c(events_b, 600)
+        m1800, _ = lp.markout_c(events_b, 1800)
+        out += [f"- исполнений {n}; markout 60 с {fmt(m60, '{:+.2f}')} ц, 600 с {fmt(m600, '{:+.2f}')} ц, "
+                f"1800 с {fmt(m1800, '{:+.2f}')} ц (live фазы 8: 600 с −2.04 ц)",
+                f"- на $100 котировок в день: M1 ${fmt(b.get('m1_per100'))}, переоценка ${fmt(b.get('mtm_per100'))}, "
+                f"нетто ${fmt(b.get('net_per100'))}; ошибок {b.get('errors', 0)}"]
+    return out + [""]
 
 
 def _live_lines(events):
@@ -551,6 +695,8 @@ def render_status(data, now=None, log_lines=50):
         rows.append(("Геоблок", "заблокирован" if st.get("geoblocked") else f"не заблокирован ({st.get('country') or '—'})"))
     out += ["| | |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows] + [""]
     events = lp.load_events(run_dir, mode)
+    if mode == "paper" and cfg.phase >= 13:
+        out += _h13_lines(data, events, now)
     if events and cfg.phase >= 2:
         out += _phase2_lines(events, now, phase=cfg.phase)
     if events and mode == "live" and cfg.phase >= 8:
