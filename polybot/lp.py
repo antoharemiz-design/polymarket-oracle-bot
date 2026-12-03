@@ -172,6 +172,16 @@ class LPConfig:
     flow_min_opp60: float = 0.75       #   share of contracts followed by an opposite trade within 60 min below: left out
     flow_size_mult: float = 1.0        #   N <= this x the smaller side's contracts per 30 min (k is cut to fit)
     flow_top: int = 60                 #   the tape is fetched for this many best candidates (M1 per dollar at k = 1)
+    # H13 (3 Dec, research/PREREG_H13.md): rewards on markets with little flow, not weather
+    paper_queue: int = 0               # 1: a paper order stands in the queue behind the displayed size at its price and
+                                       #   better (PaperExec queue=1); 0: first in the queue (phases 1-8)
+    size_floor: float = 0.0            # quote size at least this many contracts, whatever the reward's minimum size
+    skip_topics: str = ""              # comma-separated categories of market_category() never selected
+    min_quotable: float = 0.0          # selected only if quotable in at least this share of the window's snapshots
+    flow_charge_c: float = 0.0         # > 0: the ranking charges this many cents per contract a quote at the back of
+                                       #   the touch would have got a day (back_flow over the window) against the M1
+    control_phase: int = 0             # > 0 (paper): the service also runs this phase in POLYBOT_DATA/paper-control,
+                                       #   with the queue model, as the control arm of research/PREREG_H13.md
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -216,6 +226,18 @@ PHASE8 = {"quote_budget_usd": 150.0, "capital_usd": 200.0, "stop_loss_usd": 30.0
           # user, 2 Dec: the $30 stop is on the wallet (real money, rewards included once paid); the mark-to-market
           # without the rewards (the strategy's income) stops at $45, a backstop if the wallet cannot be read
           "mtm_stop_usd": 45.0}
+# H13 (research/PREREG_H13.md, user's approval of 3 Dec): rewards on persistent markets of other categories than
+# weather, sports and crypto; the daily selection charges each market for its flow at the back of the queue; quotes of
+# max(min size, 20) at the touch; a position is closed by maker quotes (taker only by the market / event block and the
+# stop); paper fills with the queue model; the phase 8 weather rules run beside it as the control arm.
+# research/H13_STRATEGIES.md: out of sample (19-23 Nov) $13-17 of M1 and -$3 of trading per $100 a day.
+PHASE13 = {"weather_only": 0, "wx_window_on": 0, "wx_cities_allow": "", "wx_cities_block": "", "wx_kinds": "",
+           "wx_local_stop_h": -1.0, "fresh_select": 0, "keep_bonus": 1.0, "min_comp_levels": 0.0, "min_rate_usd": 0.0,
+           "lookback_h": 24.0, "rebalance_h": 24.0, "snapshot_gap_s": 1800.0, "exclude_categories": "",
+           "skip_topics": "weather,sports,crypto", "min_quotable": 0.8, "flow_charge_c": 1.0, "flow_top": 60,
+           "size_floor": 20.0, "kmax": 1, "event_markets_max": 1, "max_share": 0.4, "mid_lo": 0.10, "mid_hi": 0.90,
+           "min_hours_left": 24.0, "exit_at_end": 1, "inv_reduce_h": 0.0, "inv_flatten_h": 0.0, "exit_window_h": 24.0,
+           "market_loss_usd": 6.0, "event_loss_usd": 8.0, "paper_queue": 1, "control_phase": 8}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -226,11 +248,11 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 8) picks the defaults:
-    phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults). A resumed run keeps the phase it started
-    with (polybot/service.py)."""
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 13) picks the defaults:
+    phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13). A resumed
+    run keeps the phase it started with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 8)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 13)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -251,6 +273,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 8:
         for k, v in PHASE8.items():
+            setattr(c, k, v)
+    if c.phase >= 13:
+        for k, v in PHASE13.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -317,6 +342,43 @@ def phase8_config(**kw) -> LPConfig:
     for k, v in kw.items():
         setattr(c, k, v)
     return c
+
+
+def phase13_config(**kw) -> LPConfig:
+    """LPConfig with the H13 settings (phase 8 + PHASE13), for tests and research tools."""
+    c = phase8_config(phase=13)
+    for k, v in PHASE13.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+# H13: market categories by keywords of the question and the event title (research/tools/cat_collect.py, the same
+# rules as the study of research/H13_STRATEGIES.md); the first match wins, else "other"
+CATEGORIES = [
+    ("weather", r"temperature|precipitation|rainfall|snowfall|hurricane|weather"),
+    ("crypto", r"bitcoin|\bbtc\b|ethereum|\beth\b|solana|\bxrp\b|crypto|\bfdv\b|airdrop|memecoin|doge|token launch"),
+    ("sports", r" vs\.? |\bnba\b|\bnfl\b|\bnhl\b|\bmlb\b|\bufc\b|premier league|champions league|la liga|serie a|"
+               r"bundesliga|world cup|super bowl|grand prix|\bf1\b|tennis|\batp\b|\bwta\b|open championship|"
+               r"stanley cup|finals|playoffs|mvp|heisman|ballon|\bo/u\b|spread:|win the 20|relegated|top scorer|"
+               r"cricket|\bipl\b|boxing|esports|counter-strike|league of legends|dota"),
+    ("economy", r"\bfed\b|interest rate|\bcpi\b|inflation|\bgdp\b|unemployment|recession|s&p|nasdaq|dow jones|"
+                r"\bipo\b|earnings|stock|price of gold|gold price|oil price|crude|treasury|tariff|market cap"),
+    ("culture", r"tweet|\bpost\b.*\bx\b|spotify|billboard|box office|movie|oscar|grammy|youtube|tiktok|mrbeast|"
+                r"album|song|netflix|time person|google search|app store"),
+    ("politics", r"election|president|trump|senate|house|governor|prime minister|parliament|minister|nominee|"
+                 r"party|vote|ceasefire|war\b|ukraine|russia|israel|iran|china|tariff|supreme court|congress|"
+                 r"mayor|chancellor|impeach|pope|nato|putin|zelensky|xi jinping|meeting|deal|sanction"),
+]
+_CATEGORY_RX = [(name, re.compile(rx)) for name, rx in CATEGORIES]
+
+
+def market_category(text):
+    """Category of a market from its question and event title: weather, crypto, sports, economy, culture, politics
+    or other."""
+    t = (text or "").lower()
+    return next((name for name, rx in _CATEGORY_RX if rx.search(t)), "other")
 
 
 def wx_allowed(cfg, question, now):
@@ -770,9 +832,9 @@ def select(cfg: LPConfig, now=None, log=print, sleep=time.sleep, clock=time.time
 # phase 2: rolling selection (research/PREREG_PHASE2.md). The same functions run in the bot and in the
 # simulator research/tools/lp_levers.py, so the prediction and the paper test are comparable.
 
-def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85):
-    """(M1 $/day, competitor levels, quote capital $) of quoting k x rewards_min_size at the best prices of one
-    book snapshot, or None where we cannot quote (no reward, best prices outside the zone, mid outside
+def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85, size_floor=0.0):
+    """(M1 $/day, competitor levels, quote capital $) of quoting max(k x rewards_min_size, size_floor) at the best
+    prices of one book snapshot, or None where we cannot quote (no reward, best prices outside the zone, mid outside
     [mid_lo, mid_hi]). rw = [rate, v, min]; book = [tick, bids, asks] (YES book, best first)."""
     rate, v, mn = rw
     if v <= 0 or mn <= 0 or rate <= 0:
@@ -784,7 +846,7 @@ def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85):
     mid = (b + a) / 2
     if not mid_lo <= mid <= mid_hi:
         return None
-    size = k * mn
+    size = max(k * mn, size_floor)
     return rate * m1_fraction(bids, asks, b, a, size, v, mn), comp_levels(bids, asks, mid, v, mn), size * (b + 1 - a)
 
 
@@ -806,7 +868,7 @@ def eligible(meta_c, now, exclude=(), topic=True, category="", min_age_days=0.0,
     return True
 
 
-def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85):
+def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_floor=0.0):
     """One snapshot -> {cond: [m1 at k = 1..kmax, capital at k = 1..kmax, competitor levels]} for the markets of
     `conds` we can quote there; the others are absent (M1 0, 0 competitor levels)."""
     out = {}
@@ -814,7 +876,7 @@ def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85):
         r, bk = rw.get(c), books_by_cond.get(c)
         if not r or not bk:
             continue
-        ev = [evaluate(r, bk, k, mid_lo, mid_hi) for k in range(1, kmax + 1)]
+        ev = [evaluate(r, bk, k, mid_lo, mid_hi, size_floor) for k in range(1, kmax + 1)]
         if ev[0] is None:
             continue
         out[c] = [[round(e[0], 6) for e in ev], [round(e[2], 4) for e in ev], ev[0][1]]
@@ -870,11 +932,13 @@ def allocate(rows, budget, kmax, markets_max, max_share, per_event=1):
             banned.add(top["cond"])
 
 
-def rank(snaps, events, kmax, comp_min, budget, markets_max, max_share, cands=None, adjust=None, per_event=1):
+def rank(snaps, events, kmax, comp_min, budget, markets_max, max_share, cands=None, adjust=None, per_event=1,
+         min_quotable=0.0):
     """Portfolio from the snapshot rows of the selection window (snap_rows of each snapshot, oldest first).
     Per market: M1 at each k = median over all snapshots (0 where we could not quote), capital at each k = median
     over the snapshots where we could quote, competitor levels = median (0 where we could not quote).
-    Kept: median competitor levels >= comp_min and median M1 at k = 1 above 0; then allocate().
+    Kept: median competitor levels >= comp_min, median M1 at k = 1 above 0 and (H13) quotable in at least
+    min_quotable of the snapshots; then allocate().
     cands: the markets considered (default: every market quotable at least once in the window).
     adjust: phase 3, rows -> rows before allocate() (the flow filter drops markets and cuts k).
     Returns (all kept rows, chosen rows)."""
@@ -888,7 +952,7 @@ def rank(snaps, events, kmax, comp_min, budget, markets_max, max_share, cands=No
         comp = median([v[2] if v else 0 for v in vals])
         m1_k = [median([v[0][i] if v else 0.0 for v in vals]) for i in range(kmax)]
         cap_k = [median([v[1][i] for v in seen]) for i in range(kmax)]
-        if comp + 1e-9 < comp_min or m1_k[0] <= 0:
+        if comp + 1e-9 < comp_min or m1_k[0] <= 0 or len(seen) < min_quotable * len(vals) - 1e-9:
             continue
         rows.append({"cond": c, "event": events.get(c, c), "m1_usd_day": m1_k[0], "quote_cap": cap_k[0], "comp": comp,
                      "m1_k": m1_k, "cap_k": cap_k, "k": 1, "quotable_share": len(seen) / len(vals)})
@@ -958,6 +1022,38 @@ def flow_stats(trades, t0, t1, n):
         ok += min(z, n) if j < len(opp) and opp[j] - t <= 3600 else 0.0
     return {"trades": len(rows), "buy_yes_share": buy / tot if tot else None, "opp60": ok / den if den else None,
             "side_per_30m": min(buy, tot - buy) / ((t1 - t0) / 1800)}
+
+
+def back_flow(trades, entries, cond, n, t0, t1, gap_s=1800.0):
+    """H13: contracts a day a quote of n at the BACK of the touch would have got over [t0, t1) (research/tools/
+    cat_net_oos.py). trades: taker_trades() rows; entries: SnapStore snapshot entries (oldest first) with the touch
+    sizes ("touch": {cond: [best bid size, best ask size]}) and "q" ({cond: [rate, v, min, tick, mid]}). A trade inside
+    the reward zone of the latest snapshot before it (at most gap_s + 60 s old) fills min(z - D, n) when z > D, D =
+    displayed size at the touch it hits (0 when not recorded). Returns (contracts a day, trades counted, days covered);
+    the newest 1000 trades only cover part of the window when the market is busy: the rate is over what they cover."""
+    snaps = [(e["ts"], (e.get("touch") or {}).get(cond), e["q"][cond]) for e in entries if cond in (e.get("q") or {})]
+    if not snaps:
+        return 0.0, 0, 0.0
+    sts = [x[0] for x in snaps]
+    rows = [r for r in trades if t0 <= r[0] < t1]
+    if len(trades) >= 1000 and rows:                    # a full page: covered only from its oldest trade on
+        t0 = max(t0, min(r[0] for r in trades))
+    tot, k = 0.0, 0
+    for ts, oi, sd, px, sz, *_ in rows:
+        i = bisect.bisect_right(sts, ts) - 1
+        if i < 0 or ts - sts[i] > gap_s + 60:
+            continue
+        _, touch, q = snaps[i]
+        buy_yes = (sd == "B") == (oi == 0)
+        y = px if oi == 0 else 1 - px
+        if abs(y - q[4]) > q[1] / 100 + 1e-9:
+            continue
+        d = float(touch[1] if buy_yes else touch[0]) if touch else 0.0
+        k += 1
+        if sz > d:
+            tot += min(sz - d, n)
+    days = max(t1 - t0, 3600.0) / 86400
+    return tot / days, k, days
 
 
 def flow_keep(f, n_unit, cfg):
@@ -1112,16 +1208,19 @@ class SnapStore:
             mid = (bids[0][0] + asks[0][0]) / 2
             books_c[c] = [tick, _trim(bids, mid, rw[c]["v"], "bid"), _trim(asks, mid, rw[c]["v"], "ask")]
         rwl = {c: [rw[c]["rate"], rw[c]["v"], rw[c]["min"]] for c in rw}
-        rows = snap_rows(rwl, books_c, ok, cfg.kmax, cfg.mid_lo, cfg.mid_hi)
+        rows = snap_rows(rwl, books_c, ok, cfg.kmax, cfg.mid_lo, cfg.mid_hi, cfg.size_floor)
+        touch = {}
         for c in rows:
             tick, bids, asks = books_c[c]
             q[c] = rwl[c] + [tick, round((bids[0][0] + asks[0][0]) / 2, 6)]
+            touch[c] = [bids[0][1], asks[0][1]]         # H13: the queue at the touch (back_flow)
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
         path = os.path.join(self.dir, f"books_{stamp}.json.gz")
         with gzip.open(path + ".tmp", "wt") as f:
             json.dump({"ts": now, "rw": rwl, "books": books_c}, f, separators=(",", ":"))
         os.replace(path + ".tmp", path)
-        entry = {"ts": now, "n_rewarded": len(rw), "n_eligible": len(ok), "rows": rows, "q": q, "elig": sorted(ok)}
+        entry = {"ts": now, "n_rewarded": len(rw), "n_eligible": len(ok), "rows": rows, "q": q, "elig": sorted(ok),
+                 "touch": touch}
         with open(self.rows_path, "a") as f:
             f.write(json.dumps(entry, separators=(",", ":")) + "\n")
             f.flush()
@@ -1152,6 +1251,12 @@ class SnapStore:
         first = set(ref.get("elig") or ref["rows"]) if ref else set()
         left = cfg.min_hours_left if cfg.exit_at_end else -1e6
         cands = sorted(c for c in first if eligible(self.meta.get(c), now, self.exclude, min_hours_left=left))
+        skip = {x.strip() for x in cfg.skip_topics.split(",") if x.strip()}
+        if skip:                                        # H13: categories never selected (weather, sports, crypto)
+            def cat_of(c):
+                m = self.meta.get(c) or {}
+                return market_category(f"{m.get('question') or ''} {m.get('event_title') or ''}")
+            cands = [c for c in cands if cat_of(c) not in skip]
         if cfg.weather_only:                            # phase 5: only markets the fair value model can value
             from . import wxfair
             cands = [c for c in cands if wxfair.parse_market((self.meta.get(c) or {}).get("question", ""), now)]
@@ -1215,6 +1320,32 @@ class SnapStore:
                         x = dict(x, m1_k=x["m1_k"][:kc] + [x["m1_k"][kc - 1]] * (cfg.kmax - kc))
                     out.append(x)
                 return out
+        if cfg.flow_charge_c > 0:                       # H13: M1 minus the flow a quote at the back of the touch
+            inner0 = adjust                             # would get, flow_charge_c cents per contract (the study's
+                                                        # rule "net", research/H13_STRATEGIES.md)
+            def adjust(rows):
+                rows = inner0(rows) if inner0 else rows
+                self.flow = {}
+                best = sorted(rows, key=lambda x: -x["m1_k"][0] / max(x["cap_k"][0], 1e-9))[:cfg.flow_top]
+                out = []
+                t0 = now - cfg.lookback_h * 3600
+                for x in best:
+                    c = x["cond"]
+                    last = next((e["q"][c] for e in reversed(w) if c in e["q"]), None)
+                    if last is None:
+                        continue
+                    n = max(last[2], cfg.size_floor)
+                    try:
+                        tr = self.trades_fn(c)
+                    except Exception as e:                 # no tape: the market is left out this time
+                        self.log(f"flow {c[:10]}: {e!r:.100}")
+                        continue
+                    per_day, k, days = back_flow(tr, w, c, n, t0, now, cfg.snapshot_gap_s)
+                    charge = cfg.flow_charge_c / 100 * per_day
+                    self.flow[c] = {"back_per_day": round(per_day, 2), "trades": k, "days": round(days, 3),
+                                    "charge": round(charge, 4), "m1": round(x["m1_k"][0], 4)}
+                    out.append(dict(x, m1_k=[v - charge for v in x["m1_k"]], flow_charge=charge))
+                return out
         bonus = {c for c in keep} if cfg.keep_bonus != 1.0 else set()
         if bonus:                                       # phase 7: the markets already quoted rank keep_bonus higher
             inner = adjust
@@ -1223,7 +1354,11 @@ class SnapStore:
                 rows = inner(rows) if inner else rows
                 return [dict(x, m1_k=[v * cfg.keep_bonus for v in x["m1_k"]]) if x["cond"] in bonus else x for x in rows]
         rows, chosen = rank(snaps, events, cfg.kmax, cfg.min_comp_levels, cfg.quote_budget_usd, cfg.markets_max,
-                            cfg.max_share, cands=cands, adjust=adjust, per_event=cfg.event_markets_max)
+                            cfg.max_share, cands=cands, adjust=adjust, per_event=cfg.event_markets_max,
+                            min_quotable=cfg.min_quotable)
+        for x in chosen:                                # H13: the predicted M1 without the flow charge
+            if x.get("flow_charge"):
+                x["m1_usd_day"] += x["flow_charge"]
         for x in rows + chosen:                         # the predicted M1 without the bonus (adjust() made new
             if x["cond"] in bonus:                      # dicts; allocate() copies them: no dict is seen twice)
                 x["m1_k"] = [v / cfg.keep_bonus for v in x["m1_k"]]
@@ -1236,7 +1371,8 @@ class SnapStore:
             last = next(e["q"][c] for e in reversed(w) if c in e["q"])
             rate, v, mn, tick, mid = last
             out.append({"cond": c, "q": m.get("question"), "yes": m["token"], "no": m["no"], "event": m.get("event", c),
-                        "k": x["k"], "N": x["k"] * mn, "v": v, "min": mn, "rate": rate, "tick": tick, "mid": mid,
+                        "k": x["k"], "N": max(x["k"] * mn, cfg.size_floor), "v": v, "min": mn, "rate": rate, "tick": tick,
+                        "mid": mid,
                         "quote_cap": round(x["quote_cap"], 4), "m1_usd_day": round(x["m1_usd_day"], 4),
                         "comp_levels_median": x["comp"], "end": m.get("end"), "neg_risk": m.get("neg_risk", False),
                         "fee_type": m.get("fee_type"), "fee_rate": m.get("fee_rate", 0.0), "rebate_rate": m.get("rebate_rate", 0.0)})
@@ -1249,6 +1385,11 @@ class SnapStore:
                    "available_m1": round(sum(x["m1_k"][0] for x in rows), 2)}
         if cfg.related_filter:
             summary["groups_merged"] = groups_merged
+        if cfg.flow_charge_c > 0:
+            picked = {x["cond"] for x in out}
+            summary["flow_checked"] = len(self.flow)
+            summary["flow_charge"] = round(sum(f["charge"] for c, f in self.flow.items() if c in picked), 4)
+            summary["flow"] = {c: f for c, f in self.flow.items() if c in picked}
         if cfg.flow_filter:
             summary["flow_checked"] = len(self.flow)
             summary["flow_dropped"] = sum(1 for f in self.flow.values() if f["k_max"] < 1)
@@ -1260,7 +1401,12 @@ class SnapStore:
 
 class PaperExec:
     """Orders are virtual. A public taker trade through our price fills us first (worst case,
-    the same model as the backtest). Interface shared with LiveExec:
+    the same model as the backtest); with queue=1 (H13, research/PREREG_H13.md) the order stands in the queue instead:
+    behind the displayed size at its price and better when it is placed (`ahead`), the queue in front shrinks with the
+    trades on its side at its price or better and with the book (never above the displayed size at its price and
+    better, LPTest calls observe() with each book), and a trade fills it only for the part above the queue in front
+    (2 Dec live: our fills came from the back of the queue, -2.04 c at 600 s, while the first-in-queue paper showed
+    +0.21 c). Interface shared with LiveExec:
       place(m, side, price, size) -> order id or None      side "bid" = BUY YES, "ask" = BUY NO at 1 - price
       cancel(m, oid) -> "one" | "market"                   "market": every order of ours in m is gone
       fills(markets) -> [{order, mkt, side, price, size, ts, done}]
@@ -1273,18 +1419,54 @@ class PaperExec:
     in_book = False                       # virtual orders never appear in the public book
     GONE_KEEP_S = 600.0                   # the public tape can lag; cancelled orders wait this long for their trades
 
-    def __init__(self, trades_fn=taker_trades, every_s=0.0, lifetime=0, clock=time.time, guard=None):
-        self.clock, self.lifetime, self.guard = clock, lifetime, guard
+    def __init__(self, trades_fn=taker_trades, every_s=0.0, lifetime=0, clock=time.time, guard=None, queue=0):
+        self.clock, self.lifetime, self.guard, self.qmodel = clock, lifetime, guard, queue
         self.n, self.orders, self.seen, self.since = 0, {}, set(), clock()
         self.gone = {}                                  # lifetime=1: cancelled order id -> order with its end time
         self.trades_fn, self.every_s, self.last_poll = trades_fn, every_s, 0.0
         self.skipped = 0
+        self.books = {}                                 # queue=1: market -> (bids, asks) of the last observe()
+
+    @staticmethod
+    def depth_at(levels, side, price):
+        """Displayed size at `price` and better on one side of the YES book: bids at or above a bid price, asks at or
+        below an ask price (side "ask" also for a sale of YES, "bid" for a sale of NO: the same YES side)."""
+        if side == "bid":
+            return sum(z for p, z in levels if p >= price - 1e-9)
+        return sum(z for p, z in levels if p <= price + 1e-9)
+
+    def observe(self, cond, bids, asks, ts=None):
+        """queue=1: the book of the other orders now. Every resting order of the market records the displayed size at
+        its price and better, applied (in time order with the trades) as an upper bound of the queue in front of it:
+        orders ahead that were cancelled leave the queue. Only a bound below the ones already known is kept."""
+        if not self.qmodel:
+            return
+        ts = self.clock() if ts is None else ts
+        self.books[cond] = (bids, asks)
+        for o in self.orders.values():
+            if o["mkt"] != cond:
+                continue
+            d = self.depth_at(bids if o["side"] == "bid" else asks, o["side"], o["price"])
+            low = min([o["ahead"]] + [x[1] for x in o["obs"]])
+            if d < low - 1e-9:
+                o["obs"].append((ts, d))
 
     async def place(self, m, side, price, size, sell=False):
         self.n += 1
         oid = f"paper-{self.n}"
         self.orders[oid] = {"mkt": m["cond"], "side": side, "price": price, "rem": size, "t": self.clock(), "sell": sell}
+        if self.qmodel:
+            b = self.books.get(m["cond"])
+            self.orders[oid].update(ahead=self.depth_at(b[0] if side == "bid" else b[1], side, price) if b else 0.0,
+                                    obs=[])
         return oid
+
+    @staticmethod
+    def _queue_at(o, ts):
+        """queue=1: apply the book bounds recorded up to ts to the order's queue in front."""
+        while o["obs"] and o["obs"][0][0] <= ts:
+            o["ahead"] = min(o["ahead"], o["obs"].pop(0)[1])
+        return o["ahead"]
 
     def _gone(self, oid, o):
         if o is not None and self.lifetime:
@@ -1326,6 +1508,12 @@ class PaperExec:
                 self.seen.add(key)
                 live = [(oid, o) for oid, o in mine if o["t"] <= ts + 1 and ts <= o.get("end", ts) and o["rem"] > 1e-9]
                 live.sort(key=lambda x: "end" not in x[1])  # an order that stood at the trade before one placed after it
+                if self.qmodel:                          # the trade eats the queue in front of every order it reaches
+                    buy_yes, y = (side == "B", px) if oi == 0 else (side != "B", 1 - px)
+                    reached = [(oid, o) for oid, o in live if o["side"] == ("ask" if buy_yes else "bid")]
+                    for _, o in reached:
+                        o["d0"] = self._queue_at(o, ts)
+                        o["ahead"] = max(0.0, o["ahead"] - sz)
                 bid = next((o["price"] for _, o in live if o["side"] == "bid"), None)
                 ask = next((o["price"] for _, o in live if o["side"] == "ask"), None)
                 hit = crosses((oi, side, px), bid, ask)
@@ -1335,13 +1523,20 @@ class PaperExec:
                 if self.guard is not None and not self.guard(ts, hit, o["price"]):
                     self.skipped += 1
                     continue
-                q = min(o["rem"], sz); o["rem"] -= q
+                ahead = o.get("d0", 0.0) if self.qmodel else 0.0
+                q = min(o["rem"], max(0.0, sz - ahead))
+                if q <= 1e-9:                           # the queue in front took the whole trade
+                    continue
+                o["rem"] -= q
                 done = o["rem"] <= 1e-9
                 if done:
                     self.orders.pop(oid, None)
                     self.gone.pop(oid, None)
-                out.append({"order": oid, "mkt": m["cond"], "side": hit, "price": o["price"], "size": q, "ts": ts, "done": done,
-                            "sell": bool(o.get("sell"))})
+                f = {"order": oid, "mkt": m["cond"], "side": hit, "price": o["price"], "size": q, "ts": ts, "done": done,
+                     "sell": bool(o.get("sell"))}
+                if self.qmodel:
+                    f["ahead"] = round(ahead, 2)
+                out.append(f)
         return out
 
     async def merge(self, m, pairs):
@@ -1393,6 +1588,7 @@ class LiveExec:
         self.wallet = wallet              # the funder (proxy) address: data-api positions of the whole wallet
         self.ours = {}                    # order id -> [cond, side, price, size, matched]
         self.seen = set()
+        self.counted = {}                 # (trade id, order id) -> contracts counted, until the trade fails or the run ends
         self.since = str(int(time.time()))
         self.last_reject = None           # phase 8: the exchange's reason of the last refused order (an error)
 
@@ -1455,21 +1651,44 @@ class LiveExec:
             self.log(f"cancel_all failed: {e!r}")
 
     async def fills(self, markets):
-        """Our maker fills from the account trade list; each (trade, our order) pair is counted once."""
+        """Our maker fills from the account trade list; each (trade, our order) pair is counted once.
+        A trade is counted when it is matched; it can still fail on chain (status FAILED). 2 Dec live: the bot counted
+        20 more contracts than the wallet held in two markets, exactly one order's size (a matched trade that failed,
+        then the order matched again). So (H13 step 0): a counted trade that turns FAILED is reversed (an item with
+        "reversal": True and the size counted, for LPTest.apply_unfill), and an order is never counted above its size
+        (the excess is logged and skipped)."""
         out = []
         try:
             async for t in self.c.list_account_trades(after=self.since).iter_items():
-                if str(getattr(t, "status", "")).upper().endswith("FAILED"):
-                    continue
+                failed = str(getattr(t, "status", "")).upper().endswith("FAILED")
                 for mo in t.maker_orders:
                     key = (t.id, mo.order_id)
-                    if mo.order_id not in self.ours or key in self.seen:
+                    if mo.order_id not in self.ours:
+                        continue
+                    rec = self.ours[mo.order_id]
+                    if failed:
+                        q = self.counted.pop(key, None)
+                        if q:                           # counted when matched, failed since: take it back
+                            rec[4] -= q
+                            self.log(f"trade {t.id} of order {mo.order_id[:12]} failed on chain: {q:.2f} reversed")
+                            out.append({"order": mo.order_id, "mkt": rec[0], "side": rec[1], "price": rec[2], "size": q,
+                                        "ts": t.matched_at.timestamp(), "done": False, "reversal": True,
+                                        "sell": rec[5] if len(rec) > 5 else False})
+                        self.seen.add(key)
+                        continue
+                    if key in self.seen:
                         continue
                     self.seen.add(key)
-                    rec = self.ours[mo.order_id]
-                    rec[4] += float(mo.matched_amount)
+                    q = min(float(mo.matched_amount), max(0.0, rec[3] - rec[4]))
+                    if q < float(mo.matched_amount) - 1e-6:
+                        self.log(f"trade {t.id} of order {mo.order_id[:12]}: {float(mo.matched_amount):.2f} matched, but "
+                                 f"only {rec[3] - rec[4]:.2f} of the order was left; {q:.2f} counted")
+                    if q <= 1e-9:
+                        continue
+                    rec[4] += q
+                    self.counted[key] = q
                     out.append({"order": mo.order_id, "mkt": rec[0], "side": rec[1], "price": rec[2],
-                                "size": float(mo.matched_amount), "ts": t.matched_at.timestamp(), "done": rec[4] >= rec[3] - 1e-9,
+                                "size": q, "ts": t.matched_at.timestamp(), "done": rec[4] >= rec[3] - 1e-9,
                                 "sell": rec[5] if len(rec) > 5 else False})
         except Exception as e:
             self.log(f"trade list failed: {e!r}")
@@ -1921,6 +2140,8 @@ class LPTest:
         self.acc = self._new_acc()
         self.win_cap = []                               # quote capital of the target portfolio at each sample
         self.errors = 0
+        self.errors_repeated = 0                        # the same error again within ERROR_REPEAT_S (not in errors)
+        self.err_last = {}                              # error key -> when it was last counted
         self.close_waits = 0                            # phase 6: taker closes that could not fill (market state, not
                                                         #   an error of the bot: no orders, none above the floor)
         self.closed_pnl = 0.0                           # mark-to-market of the markets that left the test
@@ -1933,6 +2154,21 @@ class LPTest:
         self.event_closed = collections.defaultdict(float)   # phase 6: event -> PnL of its retired markets
         self.liquidating = None                         # phase 4: since when the stop closes every position
         self.status_path = os.path.join(os.path.dirname(getattr(journal.f, "name", "") or "."), "status.json")
+
+    ERROR_REPEAT_S = 1800.0
+
+    def _error(self, msg, key=None, **kw):
+        """An error of the run: counted and journaled. The same key again within ERROR_REPEAT_S is counted only in
+        errors_repeated (2 Dec live: 3047 errors, a few conditions repeated every minute for hours)."""
+        now = self.clock()
+        if key is not None:
+            t = self.err_last.get(key)
+            if t is not None and now - t < self.ERROR_REPEAT_S:
+                self.errors_repeated += 1
+                return
+            self.err_last[key] = now
+        self.errors += 1
+        self.j.write("error", error=str(msg)[:300], **kw)
 
     @staticmethod
     def _fresh():
@@ -2032,6 +2268,9 @@ class LPTest:
                 s.book_fill(e["side"], e["price"], e["size"], sell=bool(e.get("sell")), fee=e.get("fee", 0.0))
                 s.lot_update(e.get("fill_ts", e.get("ts", 0.0)), e["size"] if e["side"] == "bid" else -e["size"])
                 n += ev == "fill"
+            elif ev == "unfill":                        # a fill whose trade failed on chain (live)
+                s.book_fill(e["side"], e["price"], -e["size"], sell=bool(e.get("sell")))
+                s.lot_update(e.get("fill_ts", e.get("ts", 0.0)), -e["size"] if e["side"] == "bid" else e["size"])
             elif ev == "merge":
                 s.yes -= e["pairs"]; s.no -= e["pairs"]; s.cash += e["pairs"]
         if n or self.last_rebalance is not None:
@@ -2070,9 +2309,9 @@ class LPTest:
             return
         far = lambda w, t: t - w > max(1.0, 0.1 * abs(t))   # the wallet well below the tracked position
         if far(yes, s.yes) or far(no, s.no):            # a broken read must not wipe a position (2 Dec live: the
-            self.errors += 1                            # v2 tokens read 0): an error, the tracked position kept
-            self.j.write("error", error=f"wallet and tracked position differ ({why}): tracked {s.yes:.2f} / "
-                                        f"{s.no:.2f}, wallet {yes:.2f} / {no:.2f}; not adopted", mkt=s.m["cond"])
+            self._error(f"wallet and tracked position differ ({why}): tracked {s.yes:.2f} / "   # v2 tokens read 0):
+                        f"{s.no:.2f}, wallet {yes:.2f} / {no:.2f}; not adopted",              # an error, the
+                        key=("adopt", s.m["cond"]), mkt=s.m["cond"])                         # tracked one kept
             return
         if abs(yes - s.yes) > 0.01 or abs(no - s.no) > 0.01:
             self.j.write("reconcile", mkt=s.m["cond"], tracked=[s.yes, s.no], chain=[yes, no], why=why)
@@ -2096,7 +2335,7 @@ class LPTest:
         o = s.orders[f["side"]]
         if f.get("done") and o and o[0] == f["order"]:
             s.orders[f["side"]] = None
-        for h in (60, 600):
+        for h in (60, 600, 1800):                       # 1800 s: H13 criterion 3 (research/PREREG_H13.md)
             self.pending.append((f["ts"] + h, h, f["mkt"], f["side"], f["price"], f["size"]))
         # maker rebate: a share of the taker fee rate x p x (1 - p) per contract (estimate; feeSchedule of the market)
         p = f["price"] if f["side"] == "bid" else 1 - f["price"]
@@ -2105,8 +2344,31 @@ class LPTest:
         extra = {"rebate": round(rebate, 6)} if self.cfg.phase >= 2 else {}
         if f.get("sell"):
             extra["sell"] = True
+        if "ahead" in f:                                # paper queue model: contracts in front when it filled
+            extra["ahead"] = f["ahead"]
         self.j.write("fill", mkt=f["mkt"], side=f["side"], price=f["price"], size=f["size"], fill_ts=f["ts"],
                      order=f["order"], **extra)
+
+    def apply_unfill(self, f):
+        """Live: a fill counted earlier whose trade failed on chain (LiveExec.fills): the position, cash and lots
+        go back, its pending markouts are dropped, an "unfill" event is journaled (restore() replays it)."""
+        s = self.st[f["mkt"]]
+        a = self._a(f["mkt"])
+        a["contracts"] -= f["size"]
+        s.book_fill(f["side"], f["price"], -f["size"], sell=bool(f.get("sell")))
+        s.lot_update(f["ts"], -f["size"] if f["side"] == "bid" else f["size"])
+        if f["order"] in s.inflight:
+            s.inflight[f["order"]][1] += f["size"]
+        drop = {60, 600, 1800}
+        keep = []
+        for p in reversed(self.pending):                # the newest markouts of that fill
+            if p[1] in drop and p[2:] == (f["mkt"], f["side"], f["price"], f["size"]):
+                drop.discard(p[1])
+                continue
+            keep.append(p)
+        self.pending = keep[::-1]
+        self.j.write("unfill", mkt=f["mkt"], side=f["side"], price=f["price"], size=f["size"], fill_ts=f["ts"],
+                     order=f["order"], **({"sell": True} if f.get("sell") else {}))
 
     def due_markouts(self, now):
         keep = []
@@ -2262,9 +2524,8 @@ class LPTest:
             return self._close_wait(s, now, reason, side, want, "not filled", r.get("unfilled") or "nothing filled")
         if not r:
             s.flatten_retry_at = now + self.cfg.flatten_retry_s
-            self.errors += 1
-            self.j.write("error", error=f"taker close failed ({reason}): {s.m.get('q', s.m['cond'])[:60]} "
-                                        f"{side} {want:.2f}; next try in {self.cfg.flatten_retry_s:.0f} s")
+            self._error(f"taker close failed ({reason}): {s.m.get('q', s.m['cond'])[:60]} "
+                        f"{side} {want:.2f}; next try in {self.cfg.flatten_retry_s:.0f} s", key=("flatten", s.m["cond"]))
             return
         s.wait = None
         s.book_fill(side, r["price"], r["size"], sell=bool(r.get("sell")), fee=r.get("fee", 0.0))
@@ -2326,8 +2587,7 @@ class LPTest:
             except asyncio.CancelledError:
                 raise
             except Exception as e:                       # the public API failed even after retries
-                self.errors += 1
-                self.j.write("error", error=("snapshot: " + repr(e))[:300])
+                self._error("snapshot: " + repr(e), key=("snapshot", type(e).__name__))
                 await asyncio.sleep(300)
                 continue
             await asyncio.sleep(5)
@@ -2371,6 +2631,8 @@ class LPTest:
                 return {round(o[1], 4): o[3]}
             ob, oa = without_mine(bids, mine("bid")), without_mine(asks, mine("ask"))
             s.book = (ob, oa)
+            if hasattr(self.ex, "observe"):             # paper queue model (H13): the queue in front of our orders
+                self.ex.observe(cond, ob, oa, now)
             narrow = False
             if ob and oa:
                 s.mid = (ob[0][0] + oa[0][0]) / 2
@@ -2519,9 +2781,8 @@ class LPTest:
                             continue
                     oid = await self.ex.place(s.m, side, want[side], size[side], **({"sell": True} if sell[side] else {}))
                     if not oid and getattr(self.ex, "last_reject", None):   # phase 8: a refused order is an error
-                        self.errors += 1
-                        self.j.write("error", error=f"place rejected ({side} {size[side]:.2f} at {want[side]}): "
-                                                    f"{self.ex.last_reject}"[:300], mkt=cond)
+                        self._error(f"place rejected ({side} {size[side]:.2f} at {want[side]}): {self.ex.last_reject}",
+                                    key=("place", cond, side), mkt=cond)
                         self.ex.last_reject = None
                     if oid:
                         s.orders[side] = (oid, want[side], now, size[side], sell[side])
@@ -2570,8 +2831,23 @@ class LPTest:
                 return x is not None and (self.cfg.phase < 6 or (x.exit_since is None and any(x.orders.values())))
             self.win_cap.append(sum(float(self.st[c].m.get("quote_cap") or 0.0) for c in self.target if quoting(c)))
         for f in await self.ex.fills([s.m for s in self.st.values()]):
-            if f["mkt"] in self.st:
-                self.apply_fill(f)
+            if f["mkt"] not in self.st:
+                continue
+            if f.get("reversal"):                       # live: a counted trade failed on chain
+                self.apply_unfill(f)
+                s = self.st[f["mkt"]]
+                cur = s.orders.get(f["side"])
+                res = await self.ex.cancel(s.m, f["order"])   # the order may rest again: it is not quoted any more
+                if cur and cur[0] == f["order"]:
+                    s.note_cancelled(cur, now)
+                    s.orders[f["side"]] = None
+                if res == "market":
+                    for o in s.orders.values():
+                        if o:
+                            s.note_cancelled(o, now)
+                    s.orders = {"bid": None, "ask": None}
+                continue
+            self.apply_fill(f)
         self.due_markouts(now)
         for cond, s in self.st.items():
             pairs = min(s.yes, s.no)
@@ -2703,8 +2979,7 @@ class LPTest:
                             self.j.write("reward_removed", markets=gone)
                     await self.step(now, cfgs)
                 except Exception as e:                  # a network error must not end a 48-hour run
-                    self.errors += 1
-                    self.j.write("error", error=repr(e)[:300])
+                    self._error(repr(e), key=("step", repr(e)[:60]))
                     if getattr(self.ex, "in_book", False):  # live: order state unknown, start clean
                         await self.ex.cancel_all()
                         for x in self.st.values():
@@ -3026,6 +3301,85 @@ def phase2(events, net_per100_min=20.0, cv_max=0.5, share_max=0.4, ratio_min=0.6
     }
     out["checks"] = checks
     out["verdict"] = "PASS" if all(checks.values()) else "FAIL: " + ", ".join(k for k, v in checks.items() if not v)
+    return out
+
+
+_NET_ERR = re.compile(r"URLError|HTTPError|Timeout|timed out|Connection|RemoteDisconnected|IncompleteRead|SSL|"
+                      r"Temporary failure|Name or service|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time", re.I)
+
+
+def markout_c(events, horizon, t0=None, t1=None):
+    """Size-weighted markout of the fills at `horizon` seconds, in cents, and the number of fills measured."""
+    mk = [e for e in events if e["event"] == "markout" and e.get("horizon") == horizon
+          and (t0 is None or e["ts"] >= t0) and (t1 is None or e["ts"] <= t1)]
+    q = sum(float(e["size"]) for e in mk)
+    return (100 * sum(float(e["markout"]) * float(e["size"]) for e in mk) / q if q else None), len(mk)
+
+
+def max_pos_n(events):
+    """Largest |YES - NO| of a market over its size N (pnl events against the N of the latest rebalance)."""
+    n_of, worst = {}, 0.0
+    for e in events:
+        if e["event"] == "rebalance":
+            for c, m in (e.get("markets") or {}).items():
+                n_of[c] = float(m.get("N") or n_of.get(c) or 0.0)
+        elif e["event"] == "pnl":
+            for c, yn in (e.get("positions") or {}).items():
+                if n_of.get(c):
+                    worst = max(worst, abs(yn[0] - yn[1]) / n_of[c])
+    return worst
+
+
+def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_min=8.0, m30_min=-2.0,
+               b_mk_max=-1.0, min_fills=30, share_max=0.4, pos_max=2.0):
+    """H13 paper test (research/PREREG_H13.md). Arm A (phase 13) over its first `hours` of quoting, per $100 of quotes
+    a day: M1, trading (mark-to-market of fills, closes and fees, plus rebates) and the net; 30-minute markout; the
+    largest market's share of M1; errors other than public-API failures; the largest position in N. Arm B (phase 8
+    weather rules with the same queue model) validates the fill model: its 600 s markout must be at most -1 c over at
+    least 30 fills, otherwise the test is void and nothing is concluded about A.
+    verdict: 'PASS', 'FAIL: ...', 'VOID: ...' or 'running: ...' (A has not quoted `hours` yet); a loss stop of A
+    is a FAIL at once."""
+    a = phase2(events_a, net_per100_min=net_min, hours=hours) if events_a else {"verdict": "no data"}
+    starts = [e["ts"] for e in events_a if e["event"] == "start"]
+    t0 = min(starts) if starts else None
+    t1 = (t0 + hours * 3600) if t0 is not None else None
+    inside = [e for e in events_a if t0 is not None and t0 <= e["ts"] <= t1]
+    errs = [e for e in inside if e["event"] == "error"]
+    net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
+    m30, n30 = markout_c(events_a, 1800, t0, t1)
+    b_mk, b_n = markout_c(events_b, 600) if events_b else (None, 0)
+    trade = None
+    if a.get("mtm_per100") is not None:
+        trade = a["mtm_per100"] + (a.get("rebates_per100") or 0.0)
+    out = {"a": a, "hours_a": a.get("hours", 0.0), "m1_per100": a.get("m1_per100"), "trade_per100": trade,
+           "net_per100": a.get("net_per100"), "m30_c": m30, "fills_a": n30, "max_share": a.get("max_share_last24"),
+           "errors_bot": len(errs) - net_errs, "errors_net": net_errs, "max_pos_n": max_pos_n(inside),
+           "b_markout600_c": b_mk, "fills_b": b_n}
+    v = lambda x, ok: x is not None and ok(x)
+    checks = {
+        f"B: markout 600 s <= {b_mk_max:g} c over >= {min_fills} fills": b_n >= min_fills and v(b_mk, lambda x: x <= b_mk_max),
+        f"A: M1 >= ${m1_min:g} per $100 a day": v(out["m1_per100"], lambda x: x >= m1_min),
+        f"A: trading >= ${trade_min:g} per $100 a day": v(trade, lambda x: x >= trade_min),
+        f"A: m30 >= {m30_min:g} c (if >= {min_fills} fills)": n30 < min_fills or v(m30, lambda x: x >= m30_min),
+        f"A: net >= ${net_min:g} per $100 a day": v(out["net_per100"], lambda x: x >= net_min),
+        f"A: no market > {share_max:.0%} of M1": v(out["max_share"], lambda x: x <= share_max),
+        "A: bot errors 0": out["errors_bot"] == 0,
+        f"A: position <= {pos_max:g} N": out["max_pos_n"] <= pos_max + 1e-9,
+    }
+    out["checks"] = checks
+    first = next(iter(checks))
+    stop = next((e for e in events_a if e["event"] == "stop"), None)
+    out["stopped"] = stop.get("reason") if stop else None
+    if stop is not None:                                # the loss stop ended arm A: a failure whatever else holds
+        out["verdict"] = f"FAIL: A stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
+    elif out["hours_a"] < hours - 0.6:
+        out["verdict"] = f"running: A quoted {out['hours_a']:.1f} h of {hours:g}"
+    elif not checks[first]:
+        out["verdict"] = (f"VOID: B has {b_n} fills, markout 600 s "
+                          + ("—" if b_mk is None else f"{b_mk:+.2f} c") + "; nothing is concluded about A")
+    else:
+        bad = [k for k, ok in checks.items() if not ok]
+        out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
     return out
 
 

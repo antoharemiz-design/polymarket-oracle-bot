@@ -3,7 +3,7 @@ under two market-selection rules. Answers: does picking markets by reward per do
 and does a rule that charges each market for its flow do better on the next days?
 
     python research/tools/cat_net_oos.py SCAN_DIR TAPE_DIR [TAPE_DIR ...] [--budget 150] [--toxic 1.0]
-                                         [--first-half-only]
+                                         [--first-half-only] [--topic-filter]
 
 SCAN_DIR: research/tools/lp_scan.py book snapshots (19-23 Nov, every 10 minutes). TAPE_DIRs:
 research/tools/cat_queue_collect.py files (taker tape and 1-minute mid over the same period; the random sample and
@@ -16,6 +16,8 @@ The period is split in two halves by time. Per market and half:
 Persistent markets only (snapshots with the mid in [0.10, 0.90] in at least 80% of each half; with --first-half-only
 80% of the first half and any snapshot of the second, so no knowledge of the second half is used). Second-half M1 and
 capital are per snapshot in range (the bot quotes a market only while its mid is in range). One market per event.
+--topic-filter: news topics (polybot.lp.topic_news: wars, ministers, "out as", ...) are left out, as the bot's
+permanent filter does.
 Rule "reward": rank by first-half M1 per dollar (what the bot does). Rule "net": rank by first-half M1 per dollar minus
 --toxic cents times the first-half back-of-queue contracts per dollar (a flow charge; the markout itself is too noisy
 per market to rank by). Both: fill --budget dollars of quotes, report the second half: M1, trading, net per $100.
@@ -30,7 +32,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from cat_collect import category  # noqa: E402
-from polybot.lp import m1_fraction  # noqa: E402
+from polybot.lp import m1_fraction, topic_news  # noqa: E402
 
 SKIP = ("weather", "sports", "crypto")
 
@@ -41,6 +43,7 @@ def main():
     arg = lambda k, d: type(d)(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
     budget, toxic = arg("--budget", 150.0), arg("--toxic", 1.0) / 100
     strict1 = "--first-half-only" in sys.argv   # persistence required in the first half only (no look-ahead)
+    topic = "--topic-filter" in sys.argv       # leave out the news topics of polybot.lp.topic_news (classification A)
     md = {}
     for t in tapes:
         for f in glob.glob(os.path.join(t, "*.json")):
@@ -48,6 +51,8 @@ def main():
             m = d["meta"]
             cat = m.get("category") or category(f"{m.get('question')} {m.get('event_title')}")
             if cat in SKIP or not d["prices"] or not m.get("tape_complete", True):
+                continue
+            if topic and topic_news(m.get("question") or ""):
                 continue
             md[m["conditionId"]] = (cat, m.get("event_title") or m.get("question"), d)
     files = sorted(glob.glob(os.path.join(scan, "snap_*.json.gz")))

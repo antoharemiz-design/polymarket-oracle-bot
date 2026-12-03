@@ -222,11 +222,35 @@ class ConfigTest(unittest.TestCase):
         c = lp.phase2_config(kmax=3)
         self.assertEqual((c.phase, c.kmax, c.max_min_size), (2, 3, 200.0))
 
-    def test_phase8_is_the_default(self):
+    def test_phase13_is_the_default(self):
         old = {k: os.environ.pop(k, None) for k in ("LP_PHASE", "LP_CAPITAL_USD")}
         try:
             c = lp.from_env()
+            self.assertEqual(c.phase, 13)
+            # H13 (research/PREREG_H13.md): not weather, persistent markets, the flow charge, quotes of 20 at least, paper
+            # with the queue model, the phase 8 rules as the control arm, closes by maker quotes
+            self.assertEqual((c.weather_only, c.wx_window_on, c.skip_topics, c.min_quotable, c.flow_charge_c),
+                             (0, 0, "weather,sports,crypto", 0.8, 1.0))
+            self.assertEqual((c.lookback_h, c.rebalance_h, c.fresh_select, c.size_floor, c.kmax, c.event_markets_max),
+                             (24.0, 24.0, 0, 20.0, 1, 1))
+            self.assertEqual((c.paper_queue, c.control_phase, c.inv_reduce_h, c.inv_flatten_h, c.exit_window_h),
+                             (1, 8, 0.0, 0.0, 24.0))
+            self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.mtm_stop_usd, c.test_days),
+                             (150.0, 200.0, 30.0, 45.0, 3.0))
+            self.assertEqual((c.market_loss_usd, c.event_loss_usd, c.exclude_categories, c.mid_lo, c.mid_hi),
+                             (6.0, 8.0, "", 0.10, 0.90))
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_phase8_rules(self):
+        old = {k: os.environ.pop(k, None) for k in ("LP_PHASE", "LP_CAPITAL_USD")}
+        try:
+            c = lp.from_env(phase=8)                      # the control arm of H13; a resumed phase 8 run
             self.assertEqual(c.phase, 8)
+            self.assertEqual(c.paper_queue, 0)
             # phase 8: the user's live terms of 30 Nov
             self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.min_rate_usd, c.test_days),
                              (150.0, 200.0, 30.0, 10.0, 3.0))
@@ -261,6 +285,7 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual((p3.exit_improve_ticks, p3.sell_to_reduce, p3.kmax), (1, 0, 5))
             os.environ["LP_CAPITAL_USD"] = "320"
             self.assertEqual(lp.from_env().capital_usd, 320.0)
+            self.assertEqual(lp.from_env(phase=8).capital_usd, 320.0)
             self.assertEqual(lp.phase3_config(kmax=2).phase, 3)
         finally:
             for k, v in old.items():
