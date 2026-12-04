@@ -3,7 +3,8 @@ under two market-selection rules. Answers: does picking markets by reward per do
 and does a rule that charges each market for its flow do better on the next days?
 
     python research/tools/cat_net_oos.py SCAN_DIR TAPE_DIR [TAPE_DIR ...] [--budget 150] [--toxic 1.0]
-                                         [--first-half-only] [--topic-filter]
+                                         [--first-half-only] [--topic-filter] [--min-trades 20] [--min-side 3]
+                                         [--min-flow 50]
 
 SCAN_DIR: research/tools/lp_scan.py book snapshots (19-23 Nov, every 10 minutes). TAPE_DIRs:
 research/tools/cat_queue_collect.py files (taker tape and 1-minute mid over the same period; the random sample and
@@ -18,6 +19,9 @@ Persistent markets only (snapshots with the mid in [0.10, 0.90] in at least 80% 
 capital are per snapshot in range (the bot quotes a market only while its mid is in range). One market per event.
 --topic-filter: news topics (polybot.lp.topic_news: wars, ministers, "out as", ...) are left out, as the bot's
 permanent filter does.
+--min-trades N, --min-side S, --min-flow X (H13 v2, 4 Dec: the liquidity filter of polybot.lp.liquid; phase 14 is
+20, 3, 50): only markets whose first half had at least N taker trades a day inside the reward zone, at least S buys and
+S sales of YES among them, and at least X back-of-queue contracts per $100 of quotes a day.
 Rule "reward": rank by first-half M1 per dollar (what the bot does). Rule "net": rank by first-half M1 per dollar minus
 --toxic cents times the first-half back-of-queue contracts per dollar (a flow charge; the markout itself is too noisy
 per market to rank by). Both: fill --budget dollars of quotes, report the second half: M1, trading, net per $100.
@@ -42,6 +46,7 @@ def main():
     tapes = [a for a in sys.argv[2:] if not a.startswith("--") and os.path.isdir(a)]
     arg = lambda k, d: type(d)(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
     budget, toxic = arg("--budget", 150.0), arg("--toxic", 1.0) / 100
+    min_trades, min_flow, min_side = arg("--min-trades", 0.0), arg("--min-flow", 0.0), arg("--min-side", 1)
     strict1 = "--first-half-only" in sys.argv   # persistence required in the first half only (no look-ahead)
     topic = "--topic-filter" in sys.argv       # leave out the news topics of polybot.lp.topic_news (classification A)
     md = {}
@@ -78,7 +83,7 @@ def main():
             if not 0.10 <= (bb + ba) / 2 <= 0.90:
                 continue
             size = max(float(rw[2] or 0), 20.0)
-            a = acc.setdefault(c, [[0.0, 0.0, 0, 0.0, 0.0, size] for _ in range(2)])[hf]
+            a = acc.setdefault(c, [[0.0, 0.0, 0, 0.0, 0.0, size, 0, 0, 0] for _ in range(2)])[hf]
             a[0] += rw[0] * m1_fraction(bids, asks, bb, ba, size, float(rw[1]), float(rw[2] or 0))
             a[1] += size * (bb + 1 - ba)
             a[2] += 1
@@ -106,9 +111,13 @@ def main():
                 continue
             D = float((min(lv, key=lambda l: l[0]) if sg < 0 else max(lv, key=lambda l: l[0]))[1])
             m0 = mid_at(ts - 60)
-            if m0 is None or not 0.10 <= m0 <= 0.90 or abs(y - m0) > float(rw[1]) / 100 or z <= D:
+            if m0 is None or not 0.10 <= m0 <= 0.90 or abs(y - m0) > float(rw[1]) / 100:
                 continue
             a = acc[c][0 if ts < t_mid else 1]
+            a[6] += 1
+            a[7 if buy_yes else 8] += 1
+            if z <= D:
+                continue
             q = min(z - D, a[5])
             a[3] += q
             if pt[-1] >= ts + 1800:
@@ -119,7 +128,9 @@ def main():
             continue
         cat, ev, _ = md[c]
         cap0, cap1 = a0[1] / a0[2], a1[1] / a1[2]
-        rows.append(dict(c=c, cat=cat, ev=ev, cap0=cap0, cap1=cap1,
+        if a0[6] / days[0] < min_trades or min(a0[7], a0[8]) < min_side or 100 * a0[3] / days[0] / cap0 < min_flow:
+            continue
+        rows.append(dict(c=c, cat=cat, ev=ev, cap0=cap0, cap1=cap1, trades0=a0[6] / days[0],
                          m1_0=a0[0] / a0[2], m1_1=a1[0] / a1[2],
                          fl0=a0[3] / days[0], fl1=a1[3] / days[1], tr0=a0[4] / days[0], tr1=a1[4] / days[1]))
     print(f"{len(md)} markets with tape, {len(rows)} persistent; halves {days[0]:.1f} + {days[1]:.1f} days; "

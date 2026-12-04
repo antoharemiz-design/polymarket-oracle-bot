@@ -1,0 +1,749 @@
+{
+ "collected": "2026-12-04 14:06-19:06 UTC, books every 5 s, tape every 30 s",
+ "command": "python research/tools/queue_rule_check.py collect OUT --hours 5 --weather 50 --other 30 --poll 5",
+ "markets": [
+  {
+   "cond": "0x02e5fb0a92b912df1d767478efebfde62c000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Austin be between 74-75°F on December 6?",
+   "rate": 82.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02feebeec8fbad74df46ab46b5008516dd000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Hong Kong be 27°C on December 6?",
+   "rate": 55.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02141480cd72fe2e64c8c358a8615b11e9000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Shenzhen be 28°C on December 6?",
+   "rate": 52.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02728d4876b4cee36bfdd7e4ccf1809e1d000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in New York City be between 54-55°F on December 6?",
+   "rate": 47.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0287d027c55aa6d1882669d1fe130f3981000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Beijing be 4°C on December 6?",
+   "rate": 45.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x026f520c533cd3f5ecc3d3cc3012955991000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Atlanta be between 74-75°F on December 6?",
+   "rate": 43.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x024b0656448581790e5de7087230c51784000b00000000000000000000000700",
+   "cat": "weather",
+   "q": "Will the highest temperature in Milan be 9°C on December 6?",
+   "rate": 42.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x026f520c533cd3f5ecc3d3cc3012955991000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Atlanta be between 72-73°F on December 6?",
+   "rate": 41.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02672566dc68c7e59f53e1235f0b9829e9000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Tel Aviv be 16°C on December 6?",
+   "rate": 39.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02216920e7ede62f12caa7c30795e6fea7000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Wuhan be 15°C on December 6?",
+   "rate": 37.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02672566dc68c7e59f53e1235f0b9829e9000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Tel Aviv be 15°C on December 6?",
+   "rate": 37.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x022d33c7c1ad1459a64df3cfa9931012a3000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Los Angeles be between 66-67°F on December 6?",
+   "rate": 36.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02623ade01b021e5325c78744dfc47b76f000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the lowest temperature in Miami be between 78-79°F on December 4?",
+   "rate": 36.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x027e232bb19d4123535cc95a7340abef62000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Chengdu be 19°C on December 6?",
+   "rate": 36.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02f1f3960f5c74f4715e03e2186fc4d8fd000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Jeddah be 30°C on December 6?",
+   "rate": 35.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02216920e7ede62f12caa7c30795e6fea7000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Wuhan be 14°C on December 6?",
+   "rate": 34.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02141480cd72fe2e64c8c358a8615b11e9000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Shenzhen be 27°C on December 6?",
+   "rate": 34.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02356f064770c0f07ee6f21dab188cbae8000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Dallas be between 70-71°F on December 6?",
+   "rate": 32.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02f1f3960f5c74f4715e03e2186fc4d8fd000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Jeddah be 29°C on December 6?",
+   "rate": 32.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02356f064770c0f07ee6f21dab188cbae8000b00000000000000000000000700",
+   "cat": "weather",
+   "q": "Will the highest temperature in Dallas be between 72-73°F on December 6?",
+   "rate": 31.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02feebeec8fbad74df46ab46b5008516dd000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Hong Kong be 28°C on December 6?",
+   "rate": 31.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02cd58d878e636c69387de8e91f4348380000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Atlanta be between 68-69°F on December 4?",
+   "rate": 30.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x027e232bb19d4123535cc95a7340abef62000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Chengdu be 20°C on December 6?",
+   "rate": 29.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x028fa94568f206cde2990efc420434c8e9000b00000000000000000000000700",
+   "cat": "weather",
+   "q": "Will the highest temperature in New York City be between 60-61°F on December 4?",
+   "rate": 29.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0254b210962365c0cf7b9abcfabddbdae5000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Qingdao be 15°C on December 5?",
+   "rate": 28.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x025aee91f656b2fb17fdb83aef03ff180d000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Ankara be 2°C on December 6?",
+   "rate": 28.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x026b80712f41e36ca1035cf8fcd726d6a1000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Karachi be 30°C on December 6?",
+   "rate": 28.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0287d027c55aa6d1882669d1fe130f3981000b00000000000000000000000400",
+   "cat": "weather",
+   "q": "Will the highest temperature in Beijing be 3°C on December 6?",
+   "rate": 28.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02b1f4852fe4befbd6eb127245726465db000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Shanghai be 26°C on December 6?",
+   "rate": 28.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02d3a7bc6286c6937c183696b30f11f758000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Karachi be 30°C on December 5?",
+   "rate": 28.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0293624d53125b5ba3d215ed49eb912d9e000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Miami be between 84-85°F on December 4?",
+   "rate": 27.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02f153db43b0ce343f2a970a0d4404d8f1000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Toronto be 12°C on December 5?",
+   "rate": 27.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x020906a0c9d3d56e8e7955836b6459d424000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Beijing be 6°C on December 5?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0243e76c65e7dd0437195a75b1cdd514fa000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Singapore be 33°C on December 6?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0256ce7cee66d8a0838aefc1e9f201cf14000b00000000000000000000000900",
+   "cat": "weather",
+   "q": "Will the highest temperature in Toronto be 10°C on December 4?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x026c43fb03d05c096b5ebde144dad2a48e000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Moscow be -5°C on December 5?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0269449e674c05095373efb5ea9ae747d6000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Wellington be 22°C on December 6?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x027ddeb885a0a3ab703328e692087df968000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Madrid be 12°C on December 6?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02e8d4433feafc2db58efcac8135b9e27a000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Helsinki be 5°C on December 6?",
+   "rate": 26.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02042eb2c4c886f562eaa03c5c4722e813000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Hong Kong be 26°C on December 5?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x021867f74a8196cf7f8da1a66166dfd4c7000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Los Angeles be between 66-67°F on December 5?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x023d8a9d3dd4fb04225a6d8938e8ea110c000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Austin be between 82-83°F on December 5?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x024b0656448581790e5de7087230c51784000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Milan be 8°C on December 6?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02521a1622b0963f8db1b23a15c18408ee000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the highest temperature in Lucknow be 26°C on December 6?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0251a90132c3a938b16984bddf459b0ac7000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the lowest temperature in Hong Kong be 24°C on December 6?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0288db3153fde6741fe8a1f7393fa34817000b00000000000000000000000700",
+   "cat": "weather",
+   "q": "Will the highest temperature in Guangzhou be 32°C on December 6?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02a4daaa63038d5eb787bda267e38f274d000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in New York City be between 66-67°F on December 5?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02b43e0e6312770daaebe1119887f37830000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Houston be between 82-83°F on December 4?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02c98e5444e8ec0426d8685714e302bb64000b00000000000000000000000600",
+   "cat": "weather",
+   "q": "Will the highest temperature in Singapore be 32°C on December 5?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x02d0b670cafd056a064b485728876af7d1000b00000000000000000000000500",
+   "cat": "weather",
+   "q": "Will the lowest temperature in Seoul (Incheon) be 9°C on December 6?",
+   "rate": 25.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0xdbe93b5a701f36076a560fa4b9ba59e365a6e8e2ea6a83764640010657277ca4",
+   "cat": "politics",
+   "q": "Will Gadi Eizenkot be the next Prime Minister of Israel?",
+   "rate": 1001.99872,
+   "v": 2.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0xb795b9f41f91d1d89f8d6e41c8fef1f254b91571af55bc5a37d2aa5f244ca69e",
+   "cat": "other",
+   "q": "Will the RSA-2048 challenge number be factored by December 31, 2027?",
+   "rate": 1000.0,
+   "v": 3.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x128e8e725fff25f7ab942cbdae8eca9ed287ea8efc6cfa1cc9b1230f2fca2162",
+   "cat": "other",
+   "q": "Jensen Huang announced resignation or removal again by March 31, 2027?",
+   "rate": 600.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x46375e6b364dd2226b5026e608e931c833f9533d6be62ec56c65df95df1799b5",
+   "cat": "culture",
+   "q": "Will TIME’s 2026 Person of the Year fall under Democrats / Midterms?",
+   "rate": 536.0,
+   "v": 3.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0xf08461cb076abdf86d096a5e4a45af8ca142f5eade2625d9f04528b42ad534b5",
+   "cat": "culture",
+   "q": "Will Abdul El-Sayed be TIME Person of the Year 2026?",
+   "rate": 503.5712,
+   "v": 3.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x9c08dd09883c33419b3dc35ee73720c0f69c33246c1c8370f9572279707a40d5",
+   "cat": "culture",
+   "q": "Will Zohran Mamdani be TIME Person of the Year 2026?",
+   "rate": 500.0,
+   "v": 3.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0xa55aba6f5c78f51112da71f57888efba75e85840a9afafe42ab9f3dedf8fc338",
+   "cat": "culture",
+   "q": "Will James Talarico be TIME Person of the Year 2026?",
+   "rate": 500.0,
+   "v": 3.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x010147a0f34c1ea2fa5859978cdffe7f37000000000000000000000000000000",
+   "cat": "other",
+   "q": "Cloudflare warning revealed as an elliptic-curve weakness by March 31?",
+   "rate": 300.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x0185f5fc2c8bd913505d7eb96a120f46f9000000000000000000000000000000",
+   "cat": "other",
+   "q": "Cloudflare warning revealed as an RSA weakness by March 31?",
+   "rate": 300.0,
+   "v": 4.5,
+   "min": 20.0
+  },
+  {
+   "cond": "0x648d2923c599233086a8b4aebf7755212c2c97a715e7994d88afc91c1d47fd7a",
+   "cat": "other",
+   "q": "Jensen Huang announced resignation or removal again by December 31, 2027?",
+   "rate": 300.0,
+   "v": 3.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x2eda086208dfc7b851f151362d91d2d737918be13b00cfbf6d3ffd52cc9598b0",
+   "cat": "other",
+   "q": "Will the average Ornn H100 rental price in January 2027 be above $3.30?",
+   "rate": 286.99872,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x096961377d74a7014436580668d38d25fcba754bff1f75b61f25abe91e4a54f8",
+   "cat": "other",
+   "q": "Will the average Ornn H100 rental price in December 2026 be above $3.00?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x2664a23cb8c514ff6fd6f7a57fa0e86d83542d7bb40c51ebca5b2f42be26ee80",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $8.80?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x39658915259f0bc087259442be52075b2be527a84da918968a44d6ace4d8c5c6",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $9.20?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x3bfb3be9c7b188fb8411e4d59a410ba7e076beb2ef79bfd72e307d049796e317",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $9.80?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x5562553cf5717b530d3af948a1b1333d6cbd728f8db6ed83dcb3dba907f8eeac",
+   "cat": "other",
+   "q": "Will the average Ornn H100 rental price in December 2026 be above $3.10?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x6205ecee5da83382be096d7264b9dc45d9702a76856eea6b668cc50576929744",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $9.00?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x66724ca682bb4d0380d325127cce2294fd76ad95711ea2b1e4e7649fc9d4dd20",
+   "cat": "other",
+   "q": "Will the average Ornn H200 rental price in December 2026 be above $6.00?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 50.0
+  },
+  {
+   "cond": "0x8715e08c49db26dfdaa915c5bf9919e53c57d9ec5b20729f2b70514df3fbef1c",
+   "cat": "other",
+   "q": "Will the average Ornn H100 rental price in December 2026 be above $3.20?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x83ecdc2ce5a602322a3b569efe314dacf45c304016ce084741fea1aadefe9306",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $8.60?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x8c9606cd58a31b882ec02479261a5ca0f355df89b4ee35a7fcf3a29035a10757",
+   "cat": "other",
+   "q": "Will the average Ornn B300 rental price in January 2027 be above $10.50?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x94b15ec92ba54c03421a54d18dc6d461ef44a942e1df80146780494259a7a7cb",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $9.60?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0x9efa3ded1559ac74bc3083145861cd7a8c9093b8cb28fc2013694c41bc1feb65",
+   "cat": "other",
+   "q": "Will the average Ornn H200 rental price in December 2026 be above $6.50?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 50.0
+  },
+  {
+   "cond": "0xb3486593d447fdbbedaa864b8caec78c29b2376106b4c907a63f168f69c84ca2",
+   "cat": "other",
+   "q": "Will the average Ornn H200 rental price in January 2027 be above $7.00?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 50.0
+  },
+  {
+   "cond": "0xbed0e64ffa45a47f8c11e84fa4b265943dfb702064c0874f8de6026f7857033d",
+   "cat": "other",
+   "q": "Will the average Ornn H200 rental price in December 2026 be above $6.75?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 50.0
+  },
+  {
+   "cond": "0xbf0627cfb7b486403a44a0f7ef353ff9e07b1b15ea4fc4a6c501a57853ba3a24",
+   "cat": "other",
+   "q": "Will the average Ornn H200 rental price in January 2027 be above $6.50?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 50.0
+  },
+  {
+   "cond": "0xcb2e074d28ebe46a5320b49e0f61f4983e5d95b29cd89a9279d61f0591c1d90d",
+   "cat": "other",
+   "q": "Will the average Ornn H200 rental price in December 2026 be above $6.25?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 50.0
+  },
+  {
+   "cond": "0xce5484c96e7e2a527fc56b840fe743fd47e3f21f5511344d9fa6c40e2ee3572f",
+   "cat": "other",
+   "q": "Will the average Ornn B300 rental price in December 2026 be above $11.00?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0xcc1a0771e0ed6f11efef458d427d7716c95a5ab86103437c458af9c8e2719e71",
+   "cat": "other",
+   "q": "Will the average Ornn B200 rental price in December 2026 be above $9.40?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  },
+  {
+   "cond": "0xe3962d8f54767d3485a541e44b9668f2bbd4788dbc4a3403d1d8f281ff4d12a6",
+   "cat": "other",
+   "q": "Will the average Ornn B300 rental price in December 2026 be above $12.00?",
+   "rate": 285.0,
+   "v": 4.5,
+   "min": 200.0
+  }
+ ],
+ "result": {
+  "front/other": {
+   "fills": 241,
+   "contracts": 18603.568426999987,
+   "per100h": 79.29147805139901,
+   "ahead": 0.0,
+   "first": 1.0,
+   "m60": 0.16265987743556684,
+   "m600": 0.1417469395165416,
+   "m1800": 0.1791890221192332
+  },
+  "front/weather": {
+   "fills": 427,
+   "contracts": 4584.8643139999995,
+   "per100h": 108.26171208967091,
+   "ahead": 0.0,
+   "first": 1.0,
+   "m60": 0.09968021976129218,
+   "m600": -0.1584829524059765,
+   "m1800": 0.07882020602359079
+  },
+  "carry/other": {
+   "fills": 99,
+   "contracts": 11286.307803,
+   "per100h": 48.104105992057825,
+   "ahead": 96.75927676767677,
+   "first": 0.36363636363636365,
+   "m60": -0.11466392752960418,
+   "m600": -0.1923679267566312,
+   "m1800": -0.09785383769181077
+  },
+  "carry/weather": {
+   "fills": 200,
+   "contracts": 2242.9236720000013,
+   "per100h": 52.96181962805446,
+   "ahead": 8.979628914999994,
+   "first": 0.37,
+   "m60": -0.6496032192597919,
+   "m600": -0.4520094532093873,
+   "m1800": -0.41644622404889853
+  },
+  "back/other": {
+   "fills": 46,
+   "contracts": 5333.791135000002,
+   "per100h": 22.73349784323072,
+   "ahead": 175.56760869565215,
+   "first": 0.0,
+   "m60": -0.20340464252168303,
+   "m600": -0.34458728689488577,
+   "m1800": -0.2885989773231217
+  },
+  "back/weather": {
+   "fills": 69,
+   "contracts": 907.560599,
+   "per100h": 21.4300920471836,
+   "ahead": 27.885942028985504,
+   "first": 0.043478260869565216,
+   "m60": -1.088101437069989,
+   "m600": -1.2693839108235236,
+   "m1800": -0.6773303538448724
+  },
+  "back3/other": {
+   "fills": 43,
+   "contracts": 5094.571135000002,
+   "per100h": 21.713902734158708,
+   "ahead": 171.03116279069766,
+   "first": 0.0,
+   "m60": -0.21700116649759904,
+   "m600": -0.34479980431046614,
+   "m1800": -0.3291521389680404
+  },
+  "back3/weather": {
+   "fills": 64,
+   "contracts": 808.618276,
+   "per100h": 19.093781842015503,
+   "ahead": 28.43546874999999,
+   "first": 0.03125,
+   "m60": -1.1618697813107555,
+   "m600": -1.15177318871029,
+   "m1800": -0.6236593888520422
+  }
+ },
+ "timing": {
+  "-20": -0.024,
+  "-10": -0.0527,
+  "-5": -0.064,
+  "-3": -0.0608,
+  "-2": -0.0784,
+  "-1": -0.0893,
+  "0": -0.1622,
+  "1": -0.3154,
+  "2": -0.481,
+  "3": -0.6137,
+  "5": -0.8142,
+  "10": -0.8079,
+  "30": -0.8227
+ },
+ "guard_sensitivity_weather_m600_c": {
+  "0 s": -1.27,
+  "2 s": -1.08,
+  "3 s": -1.15,
+  "5 s": -1.01
+ }
+}

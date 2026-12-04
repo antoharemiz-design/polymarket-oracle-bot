@@ -22,6 +22,7 @@ NOT run against the exchange in the development environment (no trading keys the
 import asyncio
 import bisect
 import collections
+import concurrent.futures
 import dataclasses
 import gzip
 import itertools
@@ -174,7 +175,8 @@ class LPConfig:
     flow_top: int = 60                 #   the tape is fetched for this many best candidates (M1 per dollar at k = 1)
     # H13 (3 Dec, research/PREREG_H13.md): rewards on markets with little flow, not weather
     paper_queue: int = 0               # 1: a paper order stands in the queue behind the displayed size at its price and
-                                       #   better (PaperExec queue=1); 0: first in the queue (phases 1-8)
+                                       #   better (PaperExec queue=1); 0: first in the queue (phases 1-8); 2 (H13 v2):
+                                       #   behind the displayed size of the latest book at every trade (PaperExec)
     size_floor: float = 0.0            # quote size at least this many contracts, whatever the reward's minimum size
     skip_topics: str = ""              # comma-separated categories of market_category() never selected
     min_quotable: float = 0.0          # selected only if quotable in at least this share of the window's snapshots
@@ -182,6 +184,10 @@ class LPConfig:
                                        #   the touch would have got a day (back_flow over the window) against the M1
     control_phase: int = 0             # > 0 (paper): the service also runs this phase in POLYBOT_DATA/paper-control,
                                        #   with the queue model, as the control arm of research/PREREG_H13.md
+    # H13 v2 (4 Dec, research/PREREG_H13_V2.md): only markets with flow a quote at the back of the touch can get
+    min_trades_day: float = 0.0        # > 0: taker trades a day inside the reward zone over the window, at least
+    min_side_trades: int = 0           #   and at least this many buys of YES and as many sales over the window
+    min_back_flow: float = 0.0         # > 0: back-of-queue contracts a day (back_flow) per $ of quote capital, at least
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -238,6 +244,13 @@ PHASE13 = {"weather_only": 0, "wx_window_on": 0, "wx_cities_allow": "", "wx_citi
            "size_floor": 20.0, "kmax": 1, "event_markets_max": 1, "max_share": 0.4, "mid_lo": 0.10, "mid_hi": 0.90,
            "min_hours_left": 24.0, "exit_at_end": 1, "inv_reduce_h": 0.0, "inv_flatten_h": 0.0, "exit_window_h": 24.0,
            "market_loss_usd": 6.0, "event_loss_usd": 8.0, "paper_queue": 1, "control_phase": 8}
+# H13 v2 (research/PREREG_H13_V2.md, 4 Dec): the H13 test quoted markets nobody trades (0-2 trades a day) or with
+# 300-1000+ contracts queued at the touch: 0 fills in its first 5.6 h of quoting, the trading half of H13 untested.
+# Phase 14 selects among markets with at least 20 taker trades a day inside the reward zone, both sides, and at least
+# 0.5 back-of-queue contracts a day per $ of quotes (19-23 Nov out of sample: net +$13.74, trading -$2.77, 726 contracts per $100 a day).
+# Paper fills use the rule that reproduced live (queue=2: the latest displayed size is in front at every trade); the
+# control arm uses it too. A new run reuses the snapshots of the archived one (deploy/bin/polybot new-run): no warm-up.
+PHASE14 = {"min_trades_day": 20.0, "min_side_trades": 3, "min_back_flow": 0.5, "flow_top": 200, "paper_queue": 2}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -248,11 +261,12 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 13) picks the defaults:
-    phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13). A resumed
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 14) picks the defaults:
+    phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13; phase 14 = phase
+    13 + PHASE14). A resumed
     run keeps the phase it started with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 13)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 14)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -276,6 +290,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 13:
         for k, v in PHASE13.items():
+            setattr(c, k, v)
+    if c.phase >= 14:
+        for k, v in PHASE14.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -348,6 +365,16 @@ def phase13_config(**kw) -> LPConfig:
     """LPConfig with the H13 settings (phase 8 + PHASE13), for tests and research tools."""
     c = phase8_config(phase=13)
     for k, v in PHASE13.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase14_config(**kw) -> LPConfig:
+    """LPConfig with the H13 v2 settings (phase 13 + PHASE14), for tests and research tools."""
+    c = phase13_config(phase=14)
+    for k, v in PHASE14.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -1024,13 +1051,14 @@ def flow_stats(trades, t0, t1, n):
             "side_per_30m": min(buy, tot - buy) / ((t1 - t0) / 1800)}
 
 
-def back_flow(trades, entries, cond, n, t0, t1, gap_s=1800.0):
+def back_flow(trades, entries, cond, n, t0, t1, gap_s=1800.0, sides=None):
     """H13: contracts a day a quote of n at the BACK of the touch would have got over [t0, t1) (research/tools/
     cat_net_oos.py). trades: taker_trades() rows; entries: SnapStore snapshot entries (oldest first) with the touch
     sizes ("touch": {cond: [best bid size, best ask size]}) and "q" ({cond: [rate, v, min, tick, mid]}). A trade inside
     the reward zone of the latest snapshot before it (at most gap_s + 60 s old) fills min(z - D, n) when z > D, D =
     displayed size at the touch it hits (0 when not recorded). Returns (contracts a day, trades counted, days covered);
-    the newest 1000 trades only cover part of the window when the market is busy: the rate is over what they cover."""
+    the newest 1000 trades only cover part of the window when the market is busy: the rate is over what they cover.
+    sides: a dict that receives the trades counted by direction ({"buy": buys of YES, "sell": sales of YES})."""
     snaps = [(e["ts"], (e.get("touch") or {}).get(cond), e["q"][cond]) for e in entries if cond in (e.get("q") or {})]
     if not snaps:
         return 0.0, 0, 0.0
@@ -1050,10 +1078,25 @@ def back_flow(trades, entries, cond, n, t0, t1, gap_s=1800.0):
             continue
         d = float(touch[1] if buy_yes else touch[0]) if touch else 0.0
         k += 1
+        if sides is not None:
+            sides["buy" if buy_yes else "sell"] = sides.get("buy" if buy_yes else "sell", 0) + 1
         if sz > d:
             tot += min(sz - d, n)
     days = max(t1 - t0, 3600.0) / 86400
     return tot / days, k, days
+
+
+def liquid(cfg, trades_day, sides, back_per_usd):
+    """H13 v2 liquidity filter (research/PREREG_H13_V2.md): why a market is left out ("" = kept). trades_day: taker
+    trades a day inside the reward zone; sides: {"buy", "sell"} counts over the window; back_per_usd: back-of-queue
+    contracts a day per $ of quote capital."""
+    if cfg.min_trades_day > 0 and trades_day < cfg.min_trades_day - 1e-9:
+        return f"trades {trades_day:.1f}/day"
+    if cfg.min_side_trades > 0 and min(sides.get("buy", 0), sides.get("sell", 0)) < cfg.min_side_trades:
+        return f"one-sided {sides.get('buy', 0)}/{sides.get('sell', 0)}"
+    if cfg.min_back_flow > 0 and back_per_usd < cfg.min_back_flow - 1e-9:
+        return f"back-of-queue {back_per_usd:.2f}/$/day"
+    return ""
 
 
 def flow_keep(f, n_unit, cfg):
@@ -1329,21 +1372,35 @@ class SnapStore:
                 best = sorted(rows, key=lambda x: -x["m1_k"][0] / max(x["cap_k"][0], 1e-9))[:cfg.flow_top]
                 out = []
                 t0 = now - cfg.lookback_h * 3600
+
+                def tape(c):
+                    try:
+                        return self.trades_fn(c)
+                    except Exception as e:                 # no tape: the market is left out this time
+                        return e
+                with concurrent.futures.ThreadPoolExecutor(8) as pool:   # phase 14: 200 tapes, 8 at a time
+                    tapes = dict(zip([x["cond"] for x in best], pool.map(tape, [x["cond"] for x in best])))
                 for x in best:
                     c = x["cond"]
                     last = next((e["q"][c] for e in reversed(w) if c in e["q"]), None)
                     if last is None:
                         continue
                     n = max(last[2], cfg.size_floor)
-                    try:
-                        tr = self.trades_fn(c)
-                    except Exception as e:                 # no tape: the market is left out this time
-                        self.log(f"flow {c[:10]}: {e!r:.100}")
+                    tr = tapes[c]
+                    if isinstance(tr, Exception):
+                        self.log(f"flow {c[:10]}: {tr!r:.100}")
                         continue
-                    per_day, k, days = back_flow(tr, w, c, n, t0, now, cfg.snapshot_gap_s)
+                    sides = {}
+                    per_day, k, days = back_flow(tr, w, c, n, t0, now, cfg.snapshot_gap_s, sides=sides)
                     charge = cfg.flow_charge_c / 100 * per_day
+                    cap1 = max(x["cap_k"][0], 1e-9)
+                    why = liquid(cfg, k / days if days else 0.0, sides, per_day / cap1)
                     self.flow[c] = {"back_per_day": round(per_day, 2), "trades": k, "days": round(days, 3),
-                                    "charge": round(charge, 4), "m1": round(x["m1_k"][0], 4)}
+                                    "charge": round(charge, 4), "m1": round(x["m1_k"][0], 4),
+                                    "buys": sides.get("buy", 0), "sells": sides.get("sell", 0),
+                                    "back_per_usd": round(per_day / cap1, 3), "left_out": why}
+                    if why:                                # H13 v2: a market whose flow cannot reach our quote
+                        continue
                     out.append(dict(x, m1_k=[v - charge for v in x["m1_k"]], flow_charge=charge))
                 return out
         bonus = {c for c in keep} if cfg.keep_bonus != 1.0 else set()
@@ -1390,6 +1447,9 @@ class SnapStore:
             summary["flow_checked"] = len(self.flow)
             summary["flow_charge"] = round(sum(f["charge"] for c, f in self.flow.items() if c in picked), 4)
             summary["flow"] = {c: f for c, f in self.flow.items() if c in picked}
+            left = collections.Counter(f["left_out"].split(" ")[0] for f in self.flow.values() if f.get("left_out"))
+            if left:                                    # H13 v2: the liquidity filter's verdicts over the candidates
+                summary["flow_left_out"] = dict(left)
         if cfg.flow_filter:
             summary["flow_checked"] = len(self.flow)
             summary["flow_dropped"] = sum(1 for f in self.flow.values() if f["k_max"] < 1)
@@ -1406,7 +1466,11 @@ class PaperExec:
     trades on its side at its price or better and with the book (never above the displayed size at its price and
     better, LPTest calls observe() with each book), and a trade fills it only for the part above the queue in front
     (2 Dec live: our fills came from the back of the queue, -2.04 c at 600 s, while the first-in-queue paper showed
-    +0.21 c). Interface shared with LiveExec:
+    +0.21 c). With queue=2 (H13 v2, research/PREREG_H13_V2.md) nothing is carried: every trade meets the displayed size
+    at our price and better in the latest book at least BOOK_GUARD_S before it and fills only what is above it. queue=1 advanced the order
+    with every trade and every dip of the displayed size and put it near the front within minutes: the H13 control arm
+    showed -0.09 c at 600 s against -2.04 c live; the queue=2 rule is the estimator that reproduced live within 10%
+    (research/H13_STRATEGIES.md 1.1, 1.4; research/tools/queue_rule_check.py). Interface shared with LiveExec:
       place(m, side, price, size) -> order id or None      side "bid" = BUY YES, "ask" = BUY NO at 1 - price
       cancel(m, oid) -> "one" | "market"                   "market": every order of ours in m is gone
       fills(markets) -> [{order, mkt, side, price, size, ts, done}]
@@ -1418,6 +1482,9 @@ class PaperExec:
 
     in_book = False                       # virtual orders never appear in the public book
     GONE_KEEP_S = 600.0                   # the public tape can lag; cancelled orders wait this long for their trades
+    OBS_KEEP_S = 900.0                    # queue=2: books kept this long for the trades still to come
+    BOOK_GUARD_S = 3.0                    # queue=2: a trade meets the latest book at least this much older than its
+                                          # timestamp (the block's: a book of the 2 s before it may show the match)
 
     def __init__(self, trades_fn=taker_trades, every_s=0.0, lifetime=0, clock=time.time, guard=None, queue=0):
         self.clock, self.lifetime, self.guard, self.qmodel = clock, lifetime, guard, queue
@@ -1438,7 +1505,8 @@ class PaperExec:
     def observe(self, cond, bids, asks, ts=None):
         """queue=1: the book of the other orders now. Every resting order of the market records the displayed size at
         its price and better, applied (in time order with the trades) as an upper bound of the queue in front of it:
-        orders ahead that were cancelled leave the queue. Only a bound below the ones already known is kept."""
+        orders ahead that were cancelled leave the queue. Only a bound below the ones already known is kept.
+        queue=2: every book is recorded; a trade meets the displayed size of the latest book BOOK_GUARD_S before it."""
         if not self.qmodel:
             return
         ts = self.clock() if ts is None else ts
@@ -1447,6 +1515,11 @@ class PaperExec:
             if o["mkt"] != cond:
                 continue
             d = self.depth_at(bids if o["side"] == "bid" else asks, o["side"], o["price"])
+            if self.qmodel == 2:
+                o["obs"].append((ts, d))
+                while len(o["obs"]) > 1 and o["obs"][1][0] < ts - self.OBS_KEEP_S:   # the tape lags a few minutes
+                    o["ahead"] = o["obs"].pop(0)[1]
+                continue
             low = min([o["ahead"]] + [x[1] for x in o["obs"]])
             if d < low - 1e-9:
                 o["obs"].append((ts, d))
@@ -1461,9 +1534,13 @@ class PaperExec:
                                     obs=[])
         return oid
 
-    @staticmethod
-    def _queue_at(o, ts):
-        """queue=1: apply the book bounds recorded up to ts to the order's queue in front."""
+    def _queue_at(self, o, ts):
+        """queue=1: apply the book bounds recorded up to ts to the order's queue in front. queue=2: the displayed size
+        at the order's price and better in the latest book at least BOOK_GUARD_S before ts (at placement when none)."""
+        if self.qmodel == 2:
+            while o["obs"] and o["obs"][0][0] <= ts - self.BOOK_GUARD_S:
+                o["ahead"] = o["obs"].pop(0)[1]
+            return o["ahead"]
         while o["obs"] and o["obs"][0][0] <= ts:
             o["ahead"] = min(o["ahead"], o["obs"].pop(0)[1])
         return o["ahead"]
@@ -1513,7 +1590,8 @@ class PaperExec:
                     reached = [(oid, o) for oid, o in live if o["side"] == ("ask" if buy_yes else "bid")]
                     for _, o in reached:
                         o["d0"] = self._queue_at(o, ts)
-                        o["ahead"] = max(0.0, o["ahead"] - sz)
+                        if self.qmodel == 1:             # queue=2 carries nothing: the next book sets the queue
+                            o["ahead"] = max(0.0, o["ahead"] - sz)
                 bid = next((o["price"] for _, o in live if o["side"] == "bid"), None)
                 ask = next((o["price"] for _, o in live if o["side"] == "ask"), None)
                 hit = crosses((oi, side, px), bid, ask)
@@ -3331,12 +3409,14 @@ def max_pos_n(events):
 
 
 def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_min=8.0, m30_min=-2.0,
-               b_mk_max=-1.0, min_fills=30, share_max=0.4, pos_max=2.0):
+               b_mk_max=-1.0, min_fills=30, share_max=0.4, pos_max=2.0, min_fills_a=0):
     """H13 paper test (research/PREREG_H13.md). Arm A (phase 13) over its first `hours` of quoting, per $100 of quotes
     a day: M1, trading (mark-to-market of fills, closes and fees, plus rebates) and the net; 30-minute markout; the
     largest market's share of M1; errors other than public-API failures; the largest position in N. Arm B (phase 8
     weather rules with the same queue model) validates the fill model: its 600 s markout must be at most -1 c over at
     least 30 fills, otherwise the test is void and nothing is concluded about A.
+    min_fills_a > 0 (H13 v2, phase 14, research/PREREG_H13_V2.md): A must have at least that many fills over its
+    `hours`, so its trading result is measured, not assumed (phase 13 had no fill in its first 5.6 h of quoting).
     verdict: 'PASS', 'FAIL: ...', 'VOID: ...' or 'running: ...' (A has not quoted `hours` yet); a loss stop of A
     is a FAIL at once."""
     a = phase2(events_a, net_per100_min=net_min, hours=hours) if events_a else {"verdict": "no data"}
@@ -3347,6 +3427,7 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     errs = [e for e in inside if e["event"] == "error"]
     net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
     m30, n30 = markout_c(events_a, 1800, t0, t1)
+    n_fill = sum(1 for e in inside if e["event"] == "fill")
     b_mk, b_n = markout_c(events_b, 600) if events_b else (None, 0)
     trade = None
     if a.get("mtm_per100") is not None:
@@ -3354,7 +3435,7 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     out = {"a": a, "hours_a": a.get("hours", 0.0), "m1_per100": a.get("m1_per100"), "trade_per100": trade,
            "net_per100": a.get("net_per100"), "m30_c": m30, "fills_a": n30, "max_share": a.get("max_share_last24"),
            "errors_bot": len(errs) - net_errs, "errors_net": net_errs, "max_pos_n": max_pos_n(inside),
-           "b_markout600_c": b_mk, "fills_b": b_n}
+           "b_markout600_c": b_mk, "fills_b": b_n, "fills_a_all": n_fill}
     v = lambda x, ok: x is not None and ok(x)
     checks = {
         f"B: markout 600 s <= {b_mk_max:g} c over >= {min_fills} fills": b_n >= min_fills and v(b_mk, lambda x: x <= b_mk_max),
@@ -3366,6 +3447,8 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
         "A: bot errors 0": out["errors_bot"] == 0,
         f"A: position <= {pos_max:g} N": out["max_pos_n"] <= pos_max + 1e-9,
     }
+    if min_fills_a:
+        checks[f"A: fills >= {min_fills_a}"] = n_fill >= min_fills_a
     out["checks"] = checks
     first = next(iter(checks))
     stop = next((e for e in events_a if e["event"] == "stop"), None)
