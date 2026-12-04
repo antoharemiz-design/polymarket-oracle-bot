@@ -236,5 +236,68 @@ class Phase14ServiceTest(unittest.TestCase):
         self.assertNotIn("исполнений за 72 ч", out)
 
 
+class NewRunTest(unittest.TestCase):
+    """deploy/bin/polybot new-run (paper, phase 14): the archived phase 13 run's book snapshots, and the phase 8
+    control arm's, are copied into the new run directories, so the new run quotes without a warm-up."""
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def run_new_run(self, phase_a=13, phase_b=8, env_extra=""):
+        import shutil
+        import subprocess
+        tmp = tempfile.mkdtemp()
+        data, etc, bin_ = (os.path.join(tmp, x) for x in ("data", "etc", "bin"))
+        for d in (etc, bin_):
+            os.makedirs(d)
+        for run, ph in (("paper", phase_a), ("paper-control", phase_b)):
+            os.makedirs(os.path.join(data, run, "snaps"))
+            with open(os.path.join(data, run, "run.json"), "w") as f:
+                json.dump({"started": NOW, "test_days": 3.0, "mode": "paper", "phase": ph}, f)
+            with open(os.path.join(data, run, "snaps", "rows.jsonl"), "w") as f:
+                f.write(json.dumps({"ts": NOW, "run": run}) + "\n")
+        with open(os.path.join(etc, "env"), "w") as f:
+            f.write("POLYBOT_MODE=paper\n" + env_extra)
+        real_install = shutil.which("install")
+        stubs = {"systemctl": "#!/bin/sh\nexit 0\n", "id": "#!/bin/sh\necho 0\n",
+                 # the test runs without the polybot user: the owner options are dropped
+                 "install": "#!/bin/sh\nargs=\"\"\nskip=0\nfor a in \"$@\"; do\n  if [ $skip = 1 ]; then skip=0; continue; fi\n"
+                            "  case \"$a\" in -o|-g) skip=1;; *) args=\"$args '$a'\";; esac\ndone\n"
+                            f"eval exec {real_install} $args\n"}
+        for name, body in stubs.items():
+            with open(os.path.join(bin_, name), "w") as f:
+                f.write(body)
+            os.chmod(os.path.join(bin_, name), 0o755)
+        env = dict(os.environ, PATH=bin_ + os.pathsep + os.environ.get("PATH", ""), POLYBOT_DATA=data,
+                   POLYBOT_ETC=etc, POLYBOT_ROOT=tmp)
+        out = subprocess.run(["bash", os.path.join(self.ROOT, "deploy", "bin", "polybot"), "new-run"], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return data, out.stdout
+
+    def rows(self, path):
+        with open(path) as f:
+            return json.loads(f.readline())["run"]
+
+    def test_snapshots_reused(self):
+        data, out = self.run_new_run()
+        self.assertEqual(self.rows(os.path.join(data, "paper", "snaps", "rows.jsonl")), "paper")
+        self.assertEqual(self.rows(os.path.join(data, "paper-control", "snaps", "rows.jsonl")), "paper-control")
+        self.assertFalse(os.path.exists(os.path.join(data, "paper", "run.json")))     # a new run, not a resumed one
+        self.assertEqual(out.count("reused: no warm-up"), 2, out)
+        arch = [d for d in os.listdir(data) if d.startswith("paper-archived-")]
+        self.assertEqual(len(arch), 1)
+        self.assertTrue(os.path.exists(os.path.join(data, arch[0], "snaps", "rows.jsonl")))   # copied, not moved
+
+    def test_not_reused_from_another_phase(self):
+        data, out = self.run_new_run(phase_a=8, phase_b=13)
+        self.assertFalse(os.path.exists(os.path.join(data, "paper")))
+        self.assertFalse(os.path.exists(os.path.join(data, "paper-control")))
+        self.assertNotIn("reused", out)
+
+    def test_not_reused_for_an_older_phase(self):
+        data, out = self.run_new_run(env_extra="LP_PHASE=13\n")
+        self.assertFalse(os.path.exists(os.path.join(data, "paper")))
+        self.assertNotIn("reused", out)
+
+
 if __name__ == "__main__":
     unittest.main()

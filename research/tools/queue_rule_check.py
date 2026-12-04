@@ -12,12 +12,16 @@ the touch moves, as LPTest does) under three fill rules on the same data:
 
     python research/tools/queue_rule_check.py collect OUT_DIR --hours 4 [--weather 50] [--other 30] [--poll 5]
     python research/tools/queue_rule_check.py eval OUT_DIR
+    python research/tools/queue_rule_check.py timing OUT_DIR
 
 collect: rewarded markets with a daily rate of at least $10, mid in [0.10, 0.90] and the touch inside the reward zone;
 the --weather best by rate among the weather markets (polybot.lp.market_category) and the --other best by rate among the
 rest that traded at least 20 times in the last 24 h. Books every --poll seconds (touch and depth at the touch), the
 tape every 30 s. eval: fills and size-weighted markouts at 60 / 600 / 1800 s (mid of the polled book) per rule and
-group, and the contracts per $100 of quotes per hour.
+group, the contracts per $100 of quotes per hour, the mean queue in front at the fill and the share of fills with
+less than 1 contract in front (first in the queue). timing: whether "the latest book before the trade" may already show
+the trade (the data-api timestamp is the block's; the book changes at the match): for trades at the best level of the
+book 60 s before, the displayed size there in the polls around the trade's timestamp.
 """
 import concurrent.futures as cf
 import json
@@ -158,7 +162,8 @@ def replay(ms, books, tape):
                     q = min(o["left"][rule], max(0.0, z - ahead))
                     if q > 1e-9:
                         o["left"][rule] -= q
-                        out[rule].append({"c": c, "cat": m["cat"], "ts": tts, "side": hit, "price": o["price"], "size": q})
+                        out[rule].append({"c": c, "cat": m["cat"], "ts": tts, "side": hit, "price": o["price"], "size": q,
+                                          "ahead": ahead})
             if bids and asks:
                 mid_s.setdefault(c, []).append((ts, (bids[0][0] + asks[0][0]) / 2))
             want = dict(zip(("bid", "ask"), lp.targets(bids, asks, tick, m["v"], 0.0, 1.0)))
@@ -191,9 +196,12 @@ def markouts(fills, mid_s):
         if not ts:
             continue
         sg = 1 if f["side"] == "bid" else -1
-        g = res.setdefault(f["cat"] == "weather" and "weather" or "other", {"n": 0, "q": 0.0, **{h: [0.0, 0.0] for h in HORIZONS}})
+        g = res.setdefault(f["cat"] == "weather" and "weather" or "other",
+                           {"n": 0, "q": 0.0, "ahead": 0.0, "front": 0, **{h: [0.0, 0.0] for h in HORIZONS}})
         g["n"] += 1
         g["q"] += f["size"]
+        g["ahead"] += f.get("ahead", 0.0)
+        g["front"] += f.get("ahead", 0.0) < 1.0
         for h in HORIZONS:
             i = bisect.bisect_left(ks, f["ts"] + h)
             if i < len(ks) and ks[i] - (f["ts"] + h) < 120:
@@ -211,18 +219,61 @@ def evaluate(out_dir):
     fills, qh, mid_s = replay(ms, books, tape)
     hours = (books[-1][0] - books[0][0]) / 3600
     print(f"{len(ms)} markets, {len(books)} books over {hours:.1f} h; trades {sum(len(v) for v in tape.values())}")
-    print("rule   group    fills  contracts  per $100·h   m60 c   m600 c  m1800 c")
+    print("rule   group    fills  contracts  per $100·h   m60 c   m600 c  m1800 c   ahead  first")
     rows = {}
     for rule, fs in fills.items():
         mk = markouts(fs, mid_s)
         for g, x in sorted(mk.items()):
             v = {h: (x[h][0] / x[h][1] if x[h][1] else None) for h in HORIZONS}
-            rows[(rule, g)] = dict(fills=x["n"], contracts=x["q"], per100h=100 * x["q"] / qh[g] if qh.get(g) else None, **{f"m{h}": v[h] for h in HORIZONS})
+            rows[(rule, g)] = dict(fills=x["n"], contracts=x["q"], per100h=100 * x["q"] / qh[g] if qh.get(g) else None,
+                                   ahead=x["ahead"] / x["n"], first=x["front"] / x["n"], **{f"m{h}": v[h] for h in HORIZONS})
             f = lambda y: "   —  " if y is None else f"{y:+7.2f}"
             print(f"{rule:6s} {g:8s} {x['n']:6d} {x['q']:9.0f}  {100 * x['q'] / qh[g] if qh.get(g) else 0:9.1f}  "
-                  f"{f(v[60])}  {f(v[600])}  {f(v[1800])}")
+                  f"{f(v[60])}  {f(v[600])}  {f(v[1800])}  {x['ahead'] / x['n']:6.0f}  {x['front'] / x['n']:5.0%}")
     json.dump({f"{r}/{g}": v for (r, g), v in rows.items()}, open(os.path.join(out_dir, "result.json"), "w"), indent=1)
     return rows
+
+
+def timing(out_dir, ks=(-60, -30, -10, -5, 0, 3, 5, 10, 30)):
+    import bisect
+    books = [json.loads(x) for x in open(os.path.join(out_dir, "books.jsonl"))]
+    bts = [b["ts"] for b in books]
+
+    def depth(b, c, side, y):
+        x = b["b"].get(c)
+        if not x:
+            return None
+        return depth_of(x[0] if side == "bid" else x[1], side, y)
+    acc = {k: [0.0, 0] for k in ks}
+    n = 0
+    for r in map(json.loads, open(os.path.join(out_dir, "tape.jsonl"))):
+        c, (ts, oi, sd, px, z) = r["c"], r["t"]
+        if ts < bts[0] + 70 or ts > bts[-1] - 40 or z < 5:
+            continue
+        buy_yes = (sd == "B") == (oi == 0)
+        y, side = (px if oi == 0 else 1 - px), ("ask" if buy_yes else "bid")
+        i0 = bisect.bisect_right(bts, ts - 60) - 1
+        b0 = books[i0]["b"].get(c)
+        if not b0 or not b0[0] or not b0[1] or abs((b0[1] if side == "ask" else b0[0])[0][0] - y) > 1e-9:
+            continue
+        d0 = depth(books[i0], c, side, y)
+        if not d0:
+            continue
+        n += 1
+        for k in ks:
+            dk = depth(books[bisect.bisect_right(bts, ts + k) - 1], c, side, y)
+            if dk is not None:
+                acc[k][0] += max(-1.0, min(1.0, (dk - d0) / z))
+                acc[k][1] += 1
+    print(f"{n} trades at the best level of the book 60 s before; the displayed size there, change from 60 s before "
+          f"over the trade size, in the latest poll at or before the trade's timestamp plus k:")
+    for k in ks:
+        print(f"  k {k:+4d} s: {acc[k][0] / acc[k][1]:+.3f}" if acc[k][1] else f"  k {k:+4d} s: —")
+    return {k: acc[k][0] / acc[k][1] for k in ks if acc[k][1]}
+
+
+def depth_of(levels, side, y):
+    return sum(z for p, z in levels if (p >= y - 1e-9 if side == "bid" else p <= y + 1e-9))
 
 
 if __name__ == "__main__":
@@ -230,5 +281,7 @@ if __name__ == "__main__":
     arg = lambda k, dflt: type(dflt)(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else dflt
     if cmd == "collect":
         collect(d, arg("--hours", 4.0), arg("--weather", 50), arg("--other", 30), arg("--poll", 5.0))
+    elif cmd == "timing":
+        timing(d)
     else:
         evaluate(d)
