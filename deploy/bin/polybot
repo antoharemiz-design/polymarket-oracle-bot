@@ -9,7 +9,7 @@
 #   polybot mode paper|live   switch mode; live asks for confirmation and needs keys and the main branch
 #   polybot live-check        check keys, wallet, allowance and the order path (one far post-only order, cancelled)
 #   polybot earnings          fetch the rewards actually paid for every complete day of the live run
-#   polybot new-run           archive the finished run and start a new one
+#   polybot new-run           archive the finished run and start a new one (paper phase 14: keeps its book snapshots)
 #   polybot telegram          optional alerts in Telegram (asks for the bot token and chat id)
 #   polybot update            deploy the newest commit now
 #   polybot report            publish status.md now (shows the error if the deploy key is missing)
@@ -128,6 +128,21 @@ print(r[-1]["message"]["chat"]["id"] if r and "message" in r[-1] else "")' 2> /d
     [ -d "$DATA/$m" ] && mv "$DATA/$m" "$DATA/$m-archived-$ts"
     # H13 control arm (research/PREREG_H13.md): archived with the main run, so the two arms start together
     [ -d "$DATA/$m-control" ] && mv "$DATA/$m-control" "$DATA/$m-control-archived-$ts"
+    # H13 v2 (research/PREREG_H13_V2.md): phase 14 takes its book snapshots by the rules of phase 13, so a new phase 14
+    # run keeps the snapshots of an archived phase 13+ run (and B those of an archived phase 8 arm) and quotes at once,
+    # without the 24 h warm-up
+    np=$(cfg LP_PHASE); np=${np:-14}
+    reuse() {   # reuse ARCHIVED NEW LO HI: the snapshots of ARCHIVED when its run.json says phase LO..HI
+      local ph
+      ph=$(sed -n 's/.*"phase": *\([0-9]*\).*/\1/p' "$1/run.json" 2>/dev/null | head -1)
+      [ -d "$1/snaps" ] && [ -n "$ph" ] && [ "$ph" -ge "$3" ] && [ "$ph" -le "$4" ] || return 0
+      install -d -m 750 -o polybot -g polybot "$2" && cp -a "$1/snaps" "$2/snaps" \
+        && echo "book snapshots of $1 (phase $ph) reused: no warm-up"
+    }
+    if [ "$m" = paper ] && [ "$np" -ge 14 ]; then
+      reuse "$DATA/$m-archived-$ts" "$DATA/$m" 13 14
+      reuse "$DATA/$m-control-archived-$ts" "$DATA/$m-control" 8 8
+    fi
     systemctl restart polybot; echo "new $m run started; the previous one is in $DATA/$m-archived-$ts"
     ;;
   update)

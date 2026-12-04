@@ -222,10 +222,10 @@ class ConfigTest(unittest.TestCase):
         c = lp.phase2_config(kmax=3)
         self.assertEqual((c.phase, c.kmax, c.max_min_size), (2, 3, 200.0))
 
-    def test_phase13_is_the_default(self):
+    def test_phase13_config(self):                     # the default is phase 14 since 4 Dec (tests/test_h13_v2.py)
         old = {k: os.environ.pop(k, None) for k in ("LP_PHASE", "LP_CAPITAL_USD")}
         try:
-            c = lp.from_env()
+            c = lp.from_env(phase=13)
             self.assertEqual(c.phase, 13)
             # H13 (research/PREREG_H13.md): not weather, persistent markets, the flow charge, quotes of 20 at least, paper
             # with the queue model, the phase 8 rules as the control arm, closes by maker quotes
