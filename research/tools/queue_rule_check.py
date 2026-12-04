@@ -9,6 +9,8 @@ the touch moves, as LPTest does) under three fill rules on the same data:
   back    the tape estimator of research/H13_STRATEGIES.md 1.1/1.4: each trade is compared with the displayed size at
           our price and better in the latest book before it, nothing carried: fill min(left, size - D) if size > D
           (reproduced live phase 8 within 10%: -2.07 c against -2.04 c)
+  back3   back with the latest book at least 3 s before the trade: the data-api timestamp is the block's, and a book
+          polled in the 2 s before it already shows part of the match (`timing`)   (polybot.lp.PaperExec(queue=2))
 
     python research/tools/queue_rule_check.py collect OUT_DIR --hours 4 [--weather 50] [--other 30] [--poll 5]
     python research/tools/queue_rule_check.py eval OUT_DIR
@@ -33,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from polybot import lp  # noqa: E402
 
 HORIZONS = (60, 600, 1800)
+GUARD_S = 3.0                                           # back3: books this much older than the trade's timestamp
 
 
 def pick(n_wx, n_other, log=print):
@@ -126,7 +129,7 @@ def depth(levels, side, price):
 def replay(ms, books, tape):
     """books: [(ts, {cond: [bids, asks, tick]})] in time order; tape: {cond: [(ts, oi, side, px, size)]}.
     Returns {rule: [fill dicts]} and quote dollar-hours per group."""
-    out = {"front": [], "carry": [], "back": []}
+    out = {"front": [], "carry": [], "back": [], "back3": []}
     qhours = {}
     mid_s = {}                                           # cond -> [(ts, mid)]
     for m in ms:
@@ -158,7 +161,8 @@ def replay(ms, books, tape):
                 if not hit:
                     continue
                 o = orders[hit]
-                for rule, ahead in (("front", 0.0), ("carry", o["d_carry_at"]), ("back", o["d_last"])):
+                guard = next((d for t, d in reversed(o["hist"]) if t <= tts - GUARD_S), o["hist"][0][1])
+                for rule, ahead in (("front", 0.0), ("carry", o["d_carry_at"]), ("back", o["d_last"]), ("back3", guard)):
                     q = min(o["left"][rule], max(0.0, z - ahead))
                     if q > 1e-9:
                         o["left"][rule] -= q
@@ -175,11 +179,12 @@ def replay(ms, books, tape):
                 if o is None and want[side] is not None:
                     d = depth(bids if side == "bid" else asks, side, want[side])
                     orders[side] = o = {"price": want[side], "d_carry": d, "d_carry_at": d, "d_last": d,
-                                        "left": {r: size for r in out}}
+                                        "hist": [(ts, d)], "left": {r: size for r in out}}
                 elif o is not None:
                     d = depth(bids if side == "bid" else asks, side, o["price"])
                     o["d_carry"] = min(o["d_carry"], d)  # carry: a dip of the displayed size is a cancel in front
                     o["d_last"] = d                      # back: the latest displayed size, nothing carried
+                    o["hist"] = o["hist"][-6:] + [(ts, d)]   # back3: the latest one at least GUARD_S before the trade
             if last_ts is not None and want["bid"] is not None and want["ask"] is not None:
                 g = "weather" if m["cat"] == "weather" else "other"
                 qhours[g] = qhours.get(g, 0.0) + size * (want["bid"] + 1 - want["ask"]) * (ts - last_ts) / 3600

@@ -1467,7 +1467,7 @@ class PaperExec:
     better, LPTest calls observe() with each book), and a trade fills it only for the part above the queue in front
     (2 Dec live: our fills came from the back of the queue, -2.04 c at 600 s, while the first-in-queue paper showed
     +0.21 c). With queue=2 (H13 v2, research/PREREG_H13_V2.md) nothing is carried: every trade meets the displayed size
-    at our price and better in the latest book before it and fills only what is above it. queue=1 advanced the order
+    at our price and better in the latest book at least BOOK_GUARD_S before it and fills only what is above it. queue=1 advanced the order
     with every trade and every dip of the displayed size and put it near the front within minutes: the H13 control arm
     showed -0.09 c at 600 s against -2.04 c live; the queue=2 rule is the estimator that reproduced live within 10%
     (research/H13_STRATEGIES.md 1.1, 1.4; research/tools/queue_rule_check.py). Interface shared with LiveExec:
@@ -1483,6 +1483,8 @@ class PaperExec:
     in_book = False                       # virtual orders never appear in the public book
     GONE_KEEP_S = 600.0                   # the public tape can lag; cancelled orders wait this long for their trades
     OBS_KEEP_S = 900.0                    # queue=2: books kept this long for the trades still to come
+    BOOK_GUARD_S = 3.0                    # queue=2: a trade meets the latest book at least this much older than its
+                                          # timestamp (the block's: a book of the 2 s before it may show the match)
 
     def __init__(self, trades_fn=taker_trades, every_s=0.0, lifetime=0, clock=time.time, guard=None, queue=0):
         self.clock, self.lifetime, self.guard, self.qmodel = clock, lifetime, guard, queue
@@ -1504,7 +1506,7 @@ class PaperExec:
         """queue=1: the book of the other orders now. Every resting order of the market records the displayed size at
         its price and better, applied (in time order with the trades) as an upper bound of the queue in front of it:
         orders ahead that were cancelled leave the queue. Only a bound below the ones already known is kept.
-        queue=2: every book is recorded; a trade meets the displayed size of the latest book before it."""
+        queue=2: every book is recorded; a trade meets the displayed size of the latest book BOOK_GUARD_S before it."""
         if not self.qmodel:
             return
         ts = self.clock() if ts is None else ts
@@ -1534,9 +1536,9 @@ class PaperExec:
 
     def _queue_at(self, o, ts):
         """queue=1: apply the book bounds recorded up to ts to the order's queue in front. queue=2: the displayed size
-        at the order's price and better in the latest book at or before ts (at placement when none since)."""
+        at the order's price and better in the latest book at least BOOK_GUARD_S before ts (at placement when none)."""
         if self.qmodel == 2:
-            while o["obs"] and o["obs"][0][0] <= ts:
+            while o["obs"] and o["obs"][0][0] <= ts - self.BOOK_GUARD_S:
                 o["ahead"] = o["obs"].pop(0)[1]
             return o["ahead"]
         while o["obs"] and o["obs"][0][0] <= ts:

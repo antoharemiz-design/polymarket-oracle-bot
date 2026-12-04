@@ -173,6 +173,18 @@ class PaperQueue2Test(unittest.TestCase):
                                               (NOW + 60, [(0.48, 0.0)])])       # after every trade: not applied
         self.assertEqual([(x["size"], x["ahead"], x["ts"]) for x in f], [(11.0, 4.0, NOW + 25)])
 
+    def test_a_book_of_the_seconds_before_the_trade_is_not_used(self):
+        tape = [(NOW + 21, 0, "S", 0.48, 20.0, "k1")]       # the book at +20 shows the match already (30 - 20 = 10)
+        clock = Clock()
+        ex = self.make(tape, [(0.48, 30.0)], [(0.52, 30.0)], clock)
+        f = self.run_tape(ex, clock, observe=[(NOW + 10, [(0.48, 30.0)]), (NOW + 20, [(0.48, 10.0)])])
+        self.assertEqual(f, [])                             # the book of +10 (30 in front) meets the trade
+        tape[0] = (NOW + 23, 0, "S", 0.48, 35.0, "k2")      # 3 s after a book that shows 10 in front: 20 for us
+        clock = Clock()
+        ex = self.make(tape, [(0.48, 30.0)], [(0.52, 30.0)], clock)
+        f = self.run_tape(ex, clock, observe=[(NOW + 20, [(0.48, 10.0)])])
+        self.assertEqual([(x["size"], x["ahead"]) for x in f], [(20.0, 10.0)])
+
     def test_trade_through_our_price(self):
         tape = [(NOW + 5, 0, "S", 0.46, 45.0, "k1")]       # through our 0.48: the 30 there go first, then 15 of us
         clock = Clock()
@@ -191,7 +203,8 @@ class PaperQueue2Test(unittest.TestCase):
         for i in range(1, 400):                             # a book every 5 s for 33 minutes
             ex.observe("C1", [(0.48, float(i))], [(0.52, 30.0)], NOW + 5 * i)
         self.assertLessEqual(len(o["obs"]), ex.OBS_KEEP_S / 5 + 2)
-        self.assertEqual(ex._queue_at(o, NOW + 5 * 399), 399.0)
+        self.assertEqual(ex._queue_at(o, NOW + 5 * 399), 398.0)     # the book of the trade's second: not used
+        self.assertEqual(ex._queue_at(o, NOW + 5 * 399 + 3), 399.0)
 
 
 class H13V2ReportTest(unittest.TestCase):
