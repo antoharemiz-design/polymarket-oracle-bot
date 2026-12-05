@@ -19,6 +19,8 @@ Persistent markets only (snapshots with the mid in [0.10, 0.90] in at least 80% 
 capital are per snapshot in range (the bot quotes a market only while its mid is in range). One market per event.
 --topic-filter: news topics (polybot.lp.topic_news: wars, ministers, "out as", ...) are left out, as the bot's
 permanent filter does.
+--min-hours H (5 Dec): only markets with a trade in the zone in at least H hours a day of the first half (steady flow,
+not one burst); --max-range R: only markets whose trades in the zone stayed within R (price units) in the first half.
 --min-trades N, --min-side S, --min-flow X (H13 v2, 4 Dec: the liquidity filter of polybot.lp.liquid; phase 14 is
 20, 3, 50): only markets whose first half had at least N taker trades a day inside the reward zone, at least S buys and
 S sales of YES among them, and at least X back-of-queue contracts per $100 of quotes a day.
@@ -47,6 +49,7 @@ def main():
     arg = lambda k, d: type(d)(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
     budget, toxic = arg("--budget", 150.0), arg("--toxic", 1.0) / 100
     min_trades, min_flow, min_side = arg("--min-trades", 0.0), arg("--min-flow", 0.0), arg("--min-side", 1)
+    min_hours, max_range = arg("--min-hours", 0.0), arg("--max-range", 1.0)
     strict1 = "--first-half-only" in sys.argv   # persistence required in the first half only (no look-ahead)
     topic = "--topic-filter" in sys.argv       # leave out the news topics of polybot.lp.topic_news (classification A)
     md = {}
@@ -83,7 +86,7 @@ def main():
             if not 0.10 <= (bb + ba) / 2 <= 0.90:
                 continue
             size = max(float(rw[2] or 0), 20.0)
-            a = acc.setdefault(c, [[0.0, 0.0, 0, 0.0, 0.0, size, 0, 0, 0] for _ in range(2)])[hf]
+            a = acc.setdefault(c, [[0.0, 0.0, 0, 0.0, 0.0, size, 0, 0, 0, set(), []] for _ in range(2)])[hf]
             a[0] += rw[0] * m1_fraction(bids, asks, bb, ba, size, float(rw[1]), float(rw[2] or 0))
             a[1] += size * (bb + 1 - ba)
             a[2] += 1
@@ -116,6 +119,8 @@ def main():
             a = acc[c][0 if ts < t_mid else 1]
             a[6] += 1
             a[7 if buy_yes else 8] += 1
+            a[9].add(ts // 3600)
+            a[10].append(y)
             if z <= D:
                 continue
             q = min(z - D, a[5])
@@ -130,12 +135,18 @@ def main():
         cap0, cap1 = a0[1] / a0[2], a1[1] / a1[2]
         if a0[6] / days[0] < min_trades or min(a0[7], a0[8]) < min_side or 100 * a0[3] / days[0] / cap0 < min_flow:
             continue
+        if len(a0[9]) / days[0] < min_hours:            # hours a day with a trade in the zone: steady flow, not a burst
+            continue
+        if a0[10] and max(a0[10]) - min(a0[10]) > max_range:   # the price moved more than this in the first half
+            continue
         rows.append(dict(c=c, cat=cat, ev=ev, cap0=cap0, cap1=cap1, trades0=a0[6] / days[0],
                          m1_0=a0[0] / a0[2], m1_1=a1[0] / a1[2],
                          fl0=a0[3] / days[0], fl1=a1[3] / days[1], tr0=a0[4] / days[0], tr1=a1[4] / days[1]))
     print(f"{len(md)} markets with tape, {len(rows)} persistent; halves {days[0]:.1f} + {days[1]:.1f} days; "
           f"budget ${budget:.0f}; flow charge {100 * toxic:g} c per back-of-queue contract")
     tot = {k: sum(r[k] for r in rows) for k in ("cap1", "m1_1", "fl1", "tr1")}
+    if not rows:                                         # the filters left nothing
+        return
     print(f"all persistent: second half M1 ${100 * tot['m1_1'] / tot['cap1']:.2f} per $100, back-of-queue contracts "
           f"{100 * tot['fl1'] / tot['cap1']:.0f} per $100, trading ${100 * tot['tr1'] / tot['cap1']:+.2f} per $100 "
           f"(markout {100 * tot['tr1'] / tot['fl1'] if tot['fl1'] else 0:+.2f} c)")

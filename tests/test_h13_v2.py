@@ -1,4 +1,4 @@
-"""H13 v2 (research/PREREG_H13_V2.md): phase 14 is the default; the liquidity filter of the selection; the paper fill
+"""H13 v2 (research/PREREG_H13_V2.md): phase 14's rules (phase 15, tests/test_h13_v3.py, is the default now); the liquidity filter of the selection; the paper fill
 rule that reproduced live (queue=2: the latest displayed size is in front of every trade, nothing carried); the control
 arm with the same rule; arm A must have at least 30 fills."""
 import asyncio
@@ -12,9 +12,9 @@ from test_h13 import ISO, NOW, Clock, _Env, _control_events, _h13_events
 
 
 class Phase14ConfigTest(unittest.TestCase):
-    def test_phase14_is_the_default(self):
+    def test_phase14_rules(self):
         with _Env(LP_PHASE=None, LP_CAPITAL_USD=None, LP_PAPER_QUEUE=None):
-            c = lp.from_env()
+            c = lp.from_env(phase=14)
         self.assertEqual(c.phase, 14)
         self.assertEqual((c.min_trades_day, c.min_side_trades, c.min_back_flow, c.flow_top, c.paper_queue),
                          (20.0, 3, 0.5, 200, 2))

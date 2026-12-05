@@ -188,6 +188,9 @@ class LPConfig:
     min_trades_day: float = 0.0        # > 0: taker trades a day inside the reward zone over the window, at least
     min_side_trades: int = 0           #   and at least this many buys of YES and as many sales over the window
     min_back_flow: float = 0.0         # > 0: back-of-queue contracts a day (back_flow) per $ of quote capital, at least
+    # H13 v3 (5 Dec, research/PREREG_H13_V3.md): steady flow, not a one-day spike
+    min_days_active: int = 0           # > 0: at least min_trades_day taker trades (any price) on each of this many days
+                                       #   before the selection (a full tape page that does not reach a day passes it)
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -251,6 +254,12 @@ PHASE13 = {"weather_only": 0, "wx_window_on": 0, "wx_cities_allow": "", "wx_citi
 # Paper fills use the rule that reproduced live (queue=2: the latest displayed size is in front at every trade); the
 # control arm uses it too. A new run reuses the snapshots of the archived one (deploy/bin/polybot new-run): no warm-up.
 PHASE14 = {"min_trades_day": 20.0, "min_side_trades": 3, "min_back_flow": 0.5, "flow_top": 200, "paper_queue": 2}
+# H13 v3 (research/PREREG_H13_V3.md, 5 Dec): phase 14 got 3 fills in its first 15 h: 4 of its 6 markets had 22-48 trades
+# on the day before the selection and 0-8 on each of the 6 days before it (news spikes; after the selection 0-11 trades
+# in 15 h), and the flow charge of the ranking prefers the markets that barely pass. Phase 15 also wants 20 trades on
+# each of the 2 days before the selection and 2 back-of-queue contracts a day per $ (about 15 fills a day for $150 at
+# least), and 48 h to the market's end (it lives to the next selection and its exit window).
+PHASE15 = {"min_days_active": 2, "min_back_flow": 2.0, "min_hours_left": 48.0}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -261,12 +270,12 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 14) picks the defaults:
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 15) picks the defaults:
     phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13; phase 14 = phase
-    13 + PHASE14). A resumed
+    13 + PHASE14; phase 15 = phase 14 + PHASE15). A resumed
     run keeps the phase it started with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 14)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 15)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -293,6 +302,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 14:
         for k, v in PHASE14.items():
+            setattr(c, k, v)
+    if c.phase >= 15:
+        for k, v in PHASE15.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -365,6 +377,16 @@ def phase13_config(**kw) -> LPConfig:
     """LPConfig with the H13 settings (phase 8 + PHASE13), for tests and research tools."""
     c = phase8_config(phase=13)
     for k, v in PHASE13.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase15_config(**kw) -> LPConfig:
+    """LPConfig with the H13 v3 settings (phase 14 + PHASE15), for tests and research tools."""
+    c = phase14_config(phase=15)
+    for k, v in PHASE15.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -1086,10 +1108,25 @@ def back_flow(trades, entries, cond, n, t0, t1, gap_s=1800.0, sides=None):
     return tot / days, k, days
 
 
-def liquid(cfg, trades_day, sides, back_per_usd):
+def day_counts(trades, now, days):
+    """Taker trades (any price) on each of the `days` days before `now`, newest first; None for a day the tape page does
+    not reach while it is full (1000 rows: busier than the page shows)."""
+    full = len(trades) >= 1000
+    oldest = min((r[0] for r in trades), default=now)
+    out = []
+    for i in range(days):
+        a, b = now - (i + 1) * 86400, now - i * 86400
+        out.append(None if full and a < oldest else sum(1 for r in trades if a <= r[0] < b))
+    return out
+
+
+def liquid(cfg, trades_day, sides, back_per_usd, daily=None):
     """H13 v2 liquidity filter (research/PREREG_H13_V2.md): why a market is left out ("" = kept). trades_day: taker
     trades a day inside the reward zone; sides: {"buy", "sell"} counts over the window; back_per_usd: back-of-queue
-    contracts a day per $ of quote capital."""
+    contracts a day per $ of quote capital. H13 v3 (research/PREREG_H13_V3.md): daily, day_counts() of the
+    min_days_active days before the selection, each at least min_trades_day."""
+    if cfg.min_days_active > 0 and daily is not None and any(n is not None and n < cfg.min_trades_day for n in daily):
+        return "days " + "/".join("-" if n is None else str(n) for n in daily)
     if cfg.min_trades_day > 0 and trades_day < cfg.min_trades_day - 1e-9:
         return f"trades {trades_day:.1f}/day"
     if cfg.min_side_trades > 0 and min(sides.get("buy", 0), sides.get("sell", 0)) < cfg.min_side_trades:
@@ -1394,11 +1431,13 @@ class SnapStore:
                     per_day, k, days = back_flow(tr, w, c, n, t0, now, cfg.snapshot_gap_s, sides=sides)
                     charge = cfg.flow_charge_c / 100 * per_day
                     cap1 = max(x["cap_k"][0], 1e-9)
-                    why = liquid(cfg, k / days if days else 0.0, sides, per_day / cap1)
+                    daily = day_counts(tr, now, cfg.min_days_active) if cfg.min_days_active > 0 else None
+                    why = liquid(cfg, k / days if days else 0.0, sides, per_day / cap1, daily)
                     self.flow[c] = {"back_per_day": round(per_day, 2), "trades": k, "days": round(days, 3),
                                     "charge": round(charge, 4), "m1": round(x["m1_k"][0], 4),
                                     "buys": sides.get("buy", 0), "sells": sides.get("sell", 0),
-                                    "back_per_usd": round(per_day / cap1, 3), "left_out": why}
+                                    "back_per_usd": round(per_day / cap1, 3), "left_out": why,
+                                    **({"daily": daily} if daily is not None else {})}
                     if why:                                # H13 v2: a market whose flow cannot reach our quote
                         continue
                     out.append(dict(x, m1_k=[v - charge for v in x["m1_k"]], flow_charge=charge))
@@ -3409,7 +3448,7 @@ def max_pos_n(events):
 
 
 def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_min=8.0, m30_min=-2.0,
-               b_mk_max=-1.0, min_fills=30, share_max=0.4, pos_max=2.0, min_fills_a=0):
+               b_mk_max=-1.0, min_fills=30, share_max=0.4, pos_max=2.0, min_fills_a=0, early=None):
     """H13 paper test (research/PREREG_H13.md). Arm A (phase 13) over its first `hours` of quoting, per $100 of quotes
     a day: M1, trading (mark-to-market of fills, closes and fees, plus rebates) and the net; 30-minute markout; the
     largest market's share of M1; errors other than public-API failures; the largest position in N. Arm B (phase 8
@@ -3417,6 +3456,8 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     least 30 fills, otherwise the test is void and nothing is concluded about A.
     min_fills_a > 0 (H13 v2, phase 14, research/PREREG_H13_V2.md): A must have at least that many fills over its
     `hours`, so its trading result is measured, not assumed (phase 13 had no fill in its first 5.6 h of quoting).
+    early (H13 v3, phase 15, research/PREREG_H13_V3.md): (h, n): once A has quoted h hours with fewer than n fills in
+    them, the verdict is a FAIL at once (min_fills_a can no longer be met at a plausible rate: stop early).
     verdict: 'PASS', 'FAIL: ...', 'VOID: ...' or 'running: ...' (A has not quoted `hours` yet); a loss stop of A
     is a FAIL at once."""
     a = phase2(events_a, net_per100_min=net_min, hours=hours) if events_a else {"verdict": "no data"}
@@ -3453,8 +3494,13 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     first = next(iter(checks))
     stop = next((e for e in events_a if e["event"] == "stop"), None)
     out["stopped"] = stop.get("reason") if stop else None
+    n_early = (sum(1 for e in inside if e["event"] == "fill" and e["ts"] <= t0 + early[0] * 3600)
+               if early and t0 is not None else None)
     if stop is not None:                                # the loss stop ended arm A: a failure whatever else holds
         out["verdict"] = f"FAIL: A stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
+    elif early and out["hours_a"] >= early[0] and n_early < early[1]:
+        out["verdict"] = (f"FAIL: A has {n_early} fills in its first {early[0]:g} h (< {early[1]}): early stop, "
+                          f"{min_fills_a} fills in {hours:g} h cannot be reached")
     elif out["hours_a"] < hours - 0.6:
         out["verdict"] = f"running: A quoted {out['hours_a']:.1f} h of {hours:g}"
     elif not checks[first]:
