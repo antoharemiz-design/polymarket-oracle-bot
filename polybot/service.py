@@ -510,7 +510,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -573,16 +573,18 @@ def _phase2_lines(events, now, phase=2):
 
 def _h13_lines(data, events_a, now, phase=13):
     """status.md of the H13 paper test (research/PREREG_H13.md; phase 14: research/PREREG_H13_V2.md, with the A fill
-    count criterion): the criteria table over arm A (this run) and arm B (POLYBOT_DATA/paper-control), and the state of
+    count criterion; phase 15: research/PREREG_H13_V3.md, the same criteria and an early stop at 36 h with under 10
+    fills of A): the criteria table over arm A (this run) and arm B (POLYBOT_DATA/paper-control), and the state of
     arm B."""
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
     cdir = os.path.join(data, CONTROL_RUN)
     events_b = lp.load_events(cdir, "paper")
     v2 = phase >= 14
-    r = lp.h13_report(events_a, events_b, min_fills_a=30 if v2 else 0)
+    r = lp.h13_report(events_a, events_b, min_fills_a=30 if v2 else 0, early=(36.0, 10) if phase >= 15 else None)
     ok = list(r["checks"].values())
     mark = lambda *i: "✅" if all(ok[k] for k in i) else "❌"
-    title = "H13 v2: критерии (research/PREREG_H13_V2.md)" if v2 else "H13: критерии (research/PREREG_H13.md)"
+    title = ("H13 v3: критерии (research/PREREG_H13_V3.md)" if phase >= 15 else
+             "H13 v2: критерии (research/PREREG_H13_V2.md)" if v2 else "H13: критерии (research/PREREG_H13.md)")
     out = [f"## {title}", "",
            ("Вердикт: идёт, A котирует " + fmt(r['hours_a'], '{:.1f}') + " ч из 72; до конца ❌ значит «пока не выполнен»"
             if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
@@ -596,7 +598,8 @@ def _h13_lines(data, events_a, now, phase=13):
            f"| 5 | A: крупнейший рынок; ошибки бота (сбои API отдельно); позиция | {fmt(r['max_share'], '{:.0%}')}; "
            f"{r['errors_bot']} ({r['errors_net']}); {r['max_pos_n']:.1f} N | ≤ 40%; 0; ≤ 2 N | {mark(5, 6, 7)} |"]
     if v2:
-        out.append(f"| 6 | A: исполнений за 72 ч | {r['fills_a_all']} | ≥ 30 | {mark(8)} |")
+        out.append(f"| 6 | A: исполнений за 72 ч | {r['fills_a_all']} | ≥ 30"
+                   + ("; на 36 ч ≥ 10, иначе ранняя остановка" if phase >= 15 else "") + f" | {mark(8)} |")
     out.append("")
     cst = _read_json(os.path.join(cdir, "service_status.json"), {}) or {}
     crun = _read_json(os.path.join(cdir, "run.json"), {}) or {}

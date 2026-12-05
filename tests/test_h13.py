@@ -443,16 +443,16 @@ class ControlArmServiceTest(unittest.TestCase):
             arm = svc.control_arm()
             self.assertEqual(arm.run_dir, os.path.join(tmp, "paper-control"))
             c = arm.config()
-            self.assertEqual((c.phase, c.paper_queue, c.control_phase, c.weather_only), (8, 2, 0, 1))   # phase 14
+            self.assertEqual((c.phase, c.paper_queue, c.control_phase, c.weather_only), (8, 2, 0, 1))   # phase 15
             self.run_for(svc, 2.5)
         a = lp.load_events(os.path.join(tmp, "paper"), "paper")
         b = lp.load_events(os.path.join(tmp, "paper-control"), "paper")
         sa = next(x for x in a if x["event"] == "start")["config"]
         sb = next(x for x in b if x["event"] == "start")["config"]
-        self.assertEqual((sa["phase"], sa["paper_queue"], sa["control_phase"]), (14, 2, 8))
+        self.assertEqual((sa["phase"], sa["paper_queue"], sa["control_phase"]), (15, 2, 8))
         self.assertEqual((sb["phase"], sb["paper_queue"], sb["control_phase"]), (8, 2, 0))
         with open(os.path.join(tmp, "paper", "run.json")) as f:
-            self.assertEqual(json.load(f)["phase"], 14)
+            self.assertEqual(json.load(f)["phase"], 15)
         with open(os.path.join(tmp, "paper-control", "run.json")) as f:
             self.assertEqual(json.load(f)["phase"], 8)
         with open(os.path.join(tmp, "paper-control", "service_status.json")) as f:
@@ -464,10 +464,10 @@ class ControlArmServiceTest(unittest.TestCase):
         self.assertNotIn("CB", reb[-1]["target"])                       # weather is arm B's, never arm A's
         with _Env(**base):
             st = service.render_status(tmp)
-        self.assertIn("H13 v2: критерии", st)
+        self.assertIn("H13 v3: критерии", st)
         self.assertIn("Ветка B (контроль", st)
-        self.assertIn("Ход прогона (фаза 14)", st)
-        self.assertNotIn("правила фазы 14", st)                         # the phase 6 weather check is not for H13
+        self.assertIn("Ход прогона (фаза 15)", st)
+        self.assertNotIn("правила фазы 15", st)                         # the phase 6 weather check is not for H13
 
     def test_no_control_arm_in_live_or_phase8(self):
         service, tmp, base, kw = self.setup()
