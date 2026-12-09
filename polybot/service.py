@@ -510,7 +510,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -632,6 +632,24 @@ def _h13_lines(data, events_a, now, phase=13):
     return out + [""]
 
 
+def _h18_lines(events, now):
+    """status.md of the H18 paper test (research/PREREG_H18.md, phase 16)."""
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    r = lp.h18_report(events)
+    ok = list(r["checks"].values())
+    mark = lambda *i: "✅" if all(ok[k] for k in i) else "❌"
+    return ["## H18: критерии (research/PREREG_H18.md)", "",
+            ("Вердикт: идёт, котирует " + fmt(r["hours_a"], "{:.1f}") + " ч из 72; до конца ❌ значит «пока не выполнен»"
+             if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
+            "| # | Критерий | Сейчас | Порог | |", "|---|---|---|---|---|",
+            f"| 1 | M1 на $100 котировок в день | ${fmt(r['m1_per100'])} | ≥ $10 | {mark(0)} |",
+            f"| 2 | Торговля на $100 в день | ${fmt(r['trade_per100'])}; markout 1800 с {fmt(r['m30_c'], '{:+.2f}')} ц, "
+            f"исполнений {r['fills_a_all']} | ≥ −$5 | {mark(1)} |",
+            f"| 3 | Нетто (M1 + торговля) | **${fmt(r['net_usd_day'])}/день** (${fmt(r['net_per100'])}/$100) | ≥ $10/день и ≥ $8/$100 | {mark(2)} |",
+            f"| 4 | Крупнейший рынок; ошибки (API); позиция | {fmt(r['max_share'], '{:.0%}')}; "
+            f"{r['errors_bot']} ({r['errors_net']}); {r['max_pos_n']:.1f} N | ≤ 35%; 0; ≤ 1.5 N | {mark(3, 4, 5)} |", ""]
+
+
 def _live_lines(events):
     """status.md of a live phase 8 run: the wallet and, by UTC day, the model's M1 against the rewards paid, the 600 s
     markout and the fills (research/PREREG_PHASE8.md, criteria 1-3)."""
@@ -647,6 +665,24 @@ def _live_lines(events):
     for x in r["days"]:
         out.append(f"| {x['day']} | {fmt(x['m1'])} | {fmt(x['paid'])} | {fmt(x['ratio'])} | {fmt(x['markout600_c'])} | {x['fills']} |")
     return out + [""]
+
+
+def _h18_lines(events, now):
+    """status.md of the H18 paper test (research/PREREG_H18.md, phase 16)."""
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    r = lp.h18_report(events)
+    ok = list(r["checks"].values())
+    mark = lambda *i: "✅" if all(ok[k] for k in i) else "❌"
+    return ["## H18: критерии (research/PREREG_H18.md)", "",
+            ("Вердикт: идёт, котирует " + fmt(r["hours_a"], "{:.1f}") + " ч из 72; до конца ❌ значит «пока не выполнен»"
+             if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
+            "| # | Критерий | Сейчас | Порог | |", "|---|---|---|---|---|",
+            f"| 1 | M1 на $100 котировок в день | ${fmt(r['m1_per100'])} | ≥ $10 | {mark(0)} |",
+            f"| 2 | Торговля на $100 в день | ${fmt(r['trade_per100'])}; markout 1800 с {fmt(r['m30_c'], '{:+.2f}')} ц, "
+            f"исполнений {r['fills_a_all']} | ≥ −$5 | {mark(1)} |",
+            f"| 3 | Нетто (M1 + торговля) | **${fmt(r['net_usd_day'])}/день** (${fmt(r['net_per100'])}/$100) | ≥ $10/день и ≥ $8/$100 | {mark(2)} |",
+            f"| 4 | Крупнейший рынок; ошибки (API); позиция | {fmt(r['max_share'], '{:.0%}')}; "
+            f"{r['errors_bot']} ({r['errors_net']}); {r['max_pos_n']:.1f} N | ≤ 35%; 0; ≤ 1.5 N | {mark(3, 4, 5)} |", ""]
 
 
 def render_status(data, now=None, log_lines=50):
@@ -705,8 +741,10 @@ def render_status(data, now=None, log_lines=50):
         rows.append(("Геоблок", "заблокирован" if st.get("geoblocked") else f"не заблокирован ({st.get('country') or '—'})"))
     out += ["| | |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows] + [""]
     events = lp.load_events(run_dir, mode)
-    if mode == "paper" and cfg.phase >= 13:
+    if mode == "paper" and 13 <= cfg.phase <= 15:
         out += _h13_lines(data, events, now, phase=cfg.phase)
+    elif mode == "paper" and cfg.phase >= 16:
+        out += _h18_lines(events, now)
     if events and cfg.phase >= 2:
         out += _phase2_lines(events, now, phase=cfg.phase)
     if events and mode == "live" and cfg.phase >= 8:

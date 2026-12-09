@@ -422,7 +422,7 @@ class ControlArmServiceTest(unittest.TestCase):
                      "clobTokenIds": json.dumps(["YX", "NX"]), "createdAt": "2026-01-01T00:00:00Z",
                      "endDate": end, "active": True, "closed": False, "acceptingOrders": True}}
         busy = {t: ([(0.48, 100.0), (0.47, 100.0)], [(0.52, 100.0), (0.53, 100.0)], 0.01) for t in ("YB", "YX")}
-        base = {"POLYBOT_MARKETS": "", "LP_PHASE": None, "LP_SNAPSHOT_GAP_S": "0.2", "LP_LOOKBACK_H": str(0.4 / 3600),
+        base = {"POLYBOT_MARKETS": "", "LP_PHASE": "15", "LP_SNAPSHOT_GAP_S": "0.2", "LP_LOOKBACK_H": str(0.4 / 3600),
                 "LP_TEST_DAYS": str(60 / 86400), "LP_POLL_S": "0.01", "LP_SAMPLE_S": "0.05"}
         kw = dict(data=tmp, mode="paper", books_fn=lambda toks: {t: busy[t] for t in toks if t in busy},
                   rewards_fn=lambda: rew, trades_fn=lambda c: [], geoblock_fn=lambda: {"blocked": False, "country": "FI"},

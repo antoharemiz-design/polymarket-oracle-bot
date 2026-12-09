@@ -230,7 +230,7 @@ class Phase14ServiceTest(unittest.TestCase):
         from test_h13 import ControlArmServiceTest
         t = ControlArmServiceTest()
         _, tmp, base, kw = t.setup()
-        with _Env(**base):
+        with _Env(**dict(base, LP_PHASE="14")):
             arm = service.Service(**kw).control_arm()
             self.assertEqual((arm.config().phase, arm.config().paper_queue), (8, 2))
         with _Env(**dict(base, LP_PHASE="13")):
@@ -291,7 +291,7 @@ class NewRunTest(unittest.TestCase):
             return json.loads(f.readline())["run"]
 
     def test_snapshots_reused(self):
-        data, out = self.run_new_run()
+        data, out = self.run_new_run(env_extra="LP_PHASE=14\n")
         self.assertEqual(self.rows(os.path.join(data, "paper", "snaps", "rows.jsonl")), "paper")
         self.assertEqual(self.rows(os.path.join(data, "paper-control", "snaps", "rows.jsonl")), "paper-control")
         self.assertFalse(os.path.exists(os.path.join(data, "paper", "run.json")))     # a new run, not a resumed one
