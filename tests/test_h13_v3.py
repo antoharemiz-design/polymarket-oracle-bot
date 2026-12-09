@@ -13,10 +13,10 @@ DAY = 86400
 
 
 class Phase15ConfigTest(unittest.TestCase):
-    def test_phase15_is_the_default(self):
+    def test_phase15_rules(self):
         with _Env(LP_PHASE=None, LP_CAPITAL_USD=None, LP_PAPER_QUEUE=None, LP_MIN_BACK_FLOW=None,
                   LP_MIN_HOURS_LEFT=None, LP_MIN_DAYS_ACTIVE=None):
-            c = lp.from_env()
+            c = lp.from_env(phase=15)
         self.assertEqual(c.phase, 15)
         self.assertEqual((c.min_days_active, c.min_back_flow, c.min_hours_left), (2, 2.0, 48.0))
         # the rest is phase 14: the liquidity filter, queue=2 paper fills, the phase 8 control arm, $150, 3 days
@@ -169,7 +169,7 @@ class NewRunPhase15Test(v2.NewRunTest):
     """new-run for phase 15 reuses the archived phase 14 run's snapshots (and phase 13's, tested in test_h13_v2)."""
 
     def test_snapshots_reused_from_phase14(self):
-        data, out = self.run_new_run(phase_a=14, phase_b=8)
+        data, out = self.run_new_run(phase_a=14, phase_b=8, env_extra="LP_PHASE=15\n")
         self.assertEqual(self.rows(os.path.join(data, "paper", "snaps", "rows.jsonl")), "paper")
         self.assertEqual(self.rows(os.path.join(data, "paper-control", "snaps", "rows.jsonl")), "paper-control")
         self.assertFalse(os.path.exists(os.path.join(data, "paper", "run.json")))

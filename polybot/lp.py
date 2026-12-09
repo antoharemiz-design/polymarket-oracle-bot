@@ -191,6 +191,12 @@ class LPConfig:
     # H13 v3 (5 Dec, research/PREREG_H13_V3.md): steady flow, not a one-day spike
     min_days_active: int = 0           # > 0: at least min_trades_day taker trades (any price) on each of this many days
                                        #   before the selection (a full tape page that does not reach a day passes it)
+    # H18 (9 Dec, research/PREREG_H18.md): quiet-flow diversified liquidity rewards
+    max_trades_day: float = 0.0        # > 0: exclude markets with more taker trades/day over quiet_lookback_d
+    max_price_range: float = 0.0       # > 0: exclude markets whose YES price range (max - min) over quiet_lookback_d exceeds this
+    quiet_lookback_d: float = 7.0      # lookback window in days for the quiet-flow filter
+    max_market_cap: float = 0.0        # > 0: exclude markets whose k=1 quote capital exceeds this USD cap
+    rank_min_age_days: float = 0.0     # > 0: min market age (days) enforced in rank() so snapshot format stays compatible
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -260,6 +266,20 @@ PHASE14 = {"min_trades_day": 20.0, "min_side_trades": 3, "min_back_flow": 0.5, "
 # each of the 2 days before the selection and 2 back-of-queue contracts a day per $ (about 15 fills a day for $150 at
 # least), and 48 h to the market's end (it lives to the next selection and its exit window).
 PHASE15 = {"min_days_active": 2, "min_back_flow": 2.0, "min_hours_left": 48.0}
+# H18 (9 Dec, research/PREREG_H18.md): quiet-flow diversified liquidity rewards. Inverts H13 v2/v3's flow floor:
+# excludes busy/volatile markets (<= 15 trades/day, <= 15c range over 7d), caps market size <= $35 and share <= 25%,
+# keeps 1x N position limit, $4 market stop, $25 wallet stop on $150 quote budget, no control arm B.
+PHASE16 = {"min_trades_day": 0.0, "min_side_trades": 0, "min_back_flow": 0.0, "min_days_active": 0,
+           "control_phase": 0,
+           "max_trades_day": 15.0, "max_price_range": 0.15, "quiet_lookback_d": 7.0,
+           "flow_charge_c": 1.0, "flow_top": 200,
+           "rank_min_age_days": 3.0, "min_hours_left": 72.0, "min_rate_usd": 5.0, "min_quotable": 0.75,
+           "rebalance_h": 6.0, "keep_bonus": 1.25, "related_filter": 1,
+           "quote_budget_usd": 150.0, "capital_usd": 175.0, "stop_loss_usd": 25.0, "mtm_stop_usd": 35.0,
+           "max_share": 0.25, "max_market_cap": 35.0, "markets_max": 10,
+           "pos_limit_mult": 1.0, "pos_hard_mult": 1.5,
+           "market_loss_usd": 4.0, "event_loss_usd": 6.0, "exit_window_h": 12.0,
+           "paper_queue": 2, "test_days": 3.0}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -270,12 +290,12 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 15) picks the defaults:
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 16) picks the defaults:
     phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13; phase 14 = phase
-    13 + PHASE14; phase 15 = phase 14 + PHASE15). A resumed
+    13 + PHASE14; phase 15 = phase 14 + PHASE15; phase 16 = phase 15 + PHASE16). A resumed
     run keeps the phase it started with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 15)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 16)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -305,6 +325,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 15:
         for k, v in PHASE15.items():
+            setattr(c, k, v)
+    if c.phase >= 16:
+        for k, v in PHASE16.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -387,6 +410,16 @@ def phase15_config(**kw) -> LPConfig:
     """LPConfig with the H13 v3 settings (phase 14 + PHASE15), for tests and research tools."""
     c = phase14_config(phase=15)
     for k, v in PHASE15.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase16_config(**kw) -> LPConfig:
+    """LPConfig with the H18 settings (phase 15 + PHASE16), for tests and research tools."""
+    c = phase15_config(phase=16)
+    for k, v in PHASE16.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -1136,6 +1169,31 @@ def liquid(cfg, trades_day, sides, back_per_usd, daily=None):
     return ""
 
 
+def _quiet_stats(trades, now, lookback_d):
+    """(trades_per_day, yes_price_range) over `lookback_d` days before `now`."""
+    t0 = now - lookback_d * 86400
+    win = [r for r in trades if t0 <= r[0] <= now]
+    full = len(trades) >= 1000
+    oldest = min((r[0] for r in trades), default=now)
+    days = max((now - oldest) / 86400, 1.0 / 24.0) if (full and oldest > t0) else max(lookback_d, 1.0)
+    ps = [r[3] if r[1] == 0 else (1.0 - r[3]) for r in win]
+    rng = (max(ps) - min(ps)) if len(ps) >= 2 else 0.0
+    return len(win) / days, rng
+
+
+def quiet_check(trades, now, cfg):
+    """H18 quiet-flow filter (research/PREREG_H18.md): exclude markets with too many trades/day or too wide a YES
+    price range over cfg.quiet_lookback_d days. Empty string = kept."""
+    if cfg.max_trades_day <= 0 and cfg.max_price_range <= 0:
+        return ""
+    tpd, rng = _quiet_stats(trades, now, cfg.quiet_lookback_d)
+    if cfg.max_trades_day > 0 and tpd > cfg.max_trades_day + 1e-9:
+        return f"busy {tpd:.1f}/day"
+    if cfg.max_price_range > 0 and rng > cfg.max_price_range + 1e-9:
+        return f"range {rng * 100:.1f}c"
+    return ""
+
+
 def flow_keep(f, n_unit, cfg):
     """Phase 3 flow filter for one market: the largest k allowed (0 = left out). n_unit: rewards_min_size."""
     if not f or not f["trades"] or f["buy_yes_share"] is None or f["opp60"] is None:
@@ -1330,7 +1388,8 @@ class SnapStore:
         ref = (w[-1] if cfg.fresh_select else w[0]) if w else None
         first = set(ref.get("elig") or ref["rows"]) if ref else set()
         left = cfg.min_hours_left if cfg.exit_at_end else -1e6
-        cands = sorted(c for c in first if eligible(self.meta.get(c), now, self.exclude, min_hours_left=left))
+        cands = sorted(c for c in first if eligible(self.meta.get(c), now, self.exclude,
+                                                   min_age_days=cfg.rank_min_age_days, min_hours_left=left))
         skip = {x.strip() for x in cfg.skip_topics.split(",") if x.strip()}
         if skip:                                        # H13: categories never selected (weather, sports, crypto)
             def cat_of(c):
@@ -1433,11 +1492,20 @@ class SnapStore:
                     cap1 = max(x["cap_k"][0], 1e-9)
                     daily = day_counts(tr, now, cfg.min_days_active) if cfg.min_days_active > 0 else None
                     why = liquid(cfg, k / days if days else 0.0, sides, per_day / cap1, daily)
+                    if not why and cfg.max_market_cap > 0 and cap1 > cfg.max_market_cap + 1e-9:
+                        why = f"cap ${cap1:.0f}"
+                    if not why:
+                        why = quiet_check(tr, now, cfg)
+                    quiet_extra = {}
+                    if cfg.max_trades_day > 0 or cfg.max_price_range > 0:
+                        qtpd, qrng = _quiet_stats(tr, now, cfg.quiet_lookback_d)
+                        quiet_extra = {"quiet_tpd": round(qtpd, 2), "quiet_range_c": round(qrng * 100, 1)}
                     self.flow[c] = {"back_per_day": round(per_day, 2), "trades": k, "days": round(days, 3),
                                     "charge": round(charge, 4), "m1": round(x["m1_k"][0], 4),
                                     "buys": sides.get("buy", 0), "sells": sides.get("sell", 0),
                                     "back_per_usd": round(per_day / cap1, 3), "left_out": why,
-                                    **({"daily": daily} if daily is not None else {})}
+                                    **({"daily": daily} if daily is not None else {}),
+                                    **quiet_extra}
                     if why:                                # H13 v2: a market whose flow cannot reach our quote
                         continue
                     out.append(dict(x, m1_k=[v - charge for v in x["m1_k"]], flow_charge=charge))
@@ -3506,6 +3574,49 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     elif not checks[first]:
         out["verdict"] = (f"VOID: B has {b_n} fills, markout 600 s "
                           + ("—" if b_mk is None else f"{b_mk:+.2f} c") + "; nothing is concluded about A")
+    else:
+        bad = [k for k, ok in checks.items() if not ok]
+        out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
+    return out
+
+
+def h18_report(events, hours=72.0, m1_min=10.0, trade_min=-5.0, net_usd_min=10.0, net_per100_min=8.0,
+               share_max=0.35, pos_max=1.5):
+    """H18 paper test (research/PREREG_H18.md, phase 16): quiet-flow diversified liquidity rewards over `hours` of
+    quoting. Criteria: M1 >= $10/$100/day, trading >= -$5/$100/day, net >= $10/day (and >= $8/$100/day), largest
+    market <= 35% of M1, bot errors 0, position <= 1.5 N. No control arm B."""
+    a = phase2(events, net_per100_min=net_per100_min, hours=hours) if events else {"verdict": "no data"}
+    starts = [e["ts"] for e in events if e["event"] == "start"]
+    t0 = min(starts) if starts else None
+    t1 = (t0 + hours * 3600) if t0 is not None else None
+    inside = [e for e in events if t0 is not None and t0 <= e["ts"] <= t1]
+    errs = [e for e in inside if e["event"] == "error"]
+    net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
+    m30, n30 = markout_c(events, 1800, t0, t1)
+    n_fill = sum(1 for e in inside if e["event"] == "fill")
+    trade = (a["mtm_per100"] + (a.get("rebates_per100") or 0.0)) if a.get("mtm_per100") is not None else None
+    out = {"a": a, "hours_a": a.get("hours", 0.0), "m1_per100": a.get("m1_per100"), "trade_per100": trade,
+           "net_usd_day": a.get("net_usd_day"), "net_per100": a.get("net_per100"),
+           "m30_c": m30, "fills_a": n30, "fills_a_all": n_fill,
+           "max_share": a.get("max_share_last24"),
+           "errors_bot": len(errs) - net_errs, "errors_net": net_errs, "max_pos_n": max_pos_n(inside)}
+    v = lambda x, ok: x is not None and ok(x)
+    checks = {
+        f"M1 >= ${m1_min:g} per $100 a day": v(out["m1_per100"], lambda x: x >= m1_min),
+        f"trading >= ${trade_min:g} per $100 a day": v(trade, lambda x: x >= trade_min),
+        f"net >= ${net_usd_min:g}/day and >= ${net_per100_min:g} per $100 a day": (
+            v(out["net_usd_day"], lambda x: x >= net_usd_min) and v(out["net_per100"], lambda x: x >= net_per100_min)),
+        f"no market > {share_max:.0%} of M1": v(out["max_share"], lambda x: x <= share_max),
+        "bot errors 0": out["errors_bot"] == 0,
+        f"position <= {pos_max:g} N": out["max_pos_n"] <= pos_max + 1e-9,
+    }
+    out["checks"] = checks
+    stop = next((e for e in events if e["event"] == "stop"), None)
+    out["stopped"] = stop.get("reason") if stop else None
+    if stop is not None:
+        out["verdict"] = f"FAIL: stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
+    elif out["hours_a"] < hours - 0.6:
+        out["verdict"] = f"running: quoted {out['hours_a']:.1f} h of {hours:g}"
     else:
         bad = [k for k, ok in checks.items() if not ok]
         out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
