@@ -1,6 +1,6 @@
-"""H18 (research/PREREG_H18.md): phase 16 is the default; quiet-flow diversified liquidity rewards
-(<= 15 trades/day, <= 15 c YES price range over 7 d, age >= 3 d, cap <= $35, max share <= 25%, pos <= 1.0 N,
-no control arm B); new-run reuses snapshots from archived phase 13-16 runs without copying paper-control."""
+"""H18 (research/PREREG_H18.md): phase 16 rules (phase 17, tests/test_h18_v2.py, is the default now); quiet-flow
+diversified liquidity rewards (<= 15 trades/day, <= 15 c YES price range over 7 d, age >= 3 d, cap <= $35,
+max share <= 25%, pos <= 1.0 N, no control arm B); new-run reuses snapshots from archived phase 13-16 runs."""
 import json
 import os
 import tempfile
@@ -14,10 +14,10 @@ DAY = 86400
 
 
 class Phase16ConfigTest(unittest.TestCase):
-    def test_phase16_is_the_default(self):
+    def test_phase16_rules(self):
         with _Env(LP_PHASE=None, LP_CAPITAL_USD=None, LP_QUOTE_BUDGET_USD=None, LP_MAX_TRADES_DAY=None,
                   LP_MAX_PRICE_RANGE=None, LP_MAX_MARKET_CAP=None, LP_MAX_SHARE=None, LP_STOP_LOSS_USD=None):
-            c = lp.from_env()
+            c = lp.from_env(phase=16)
         self.assertEqual(c.phase, 16)
         self.assertEqual((c.max_trades_day, c.max_price_range, c.quiet_lookback_d, c.max_market_cap, c.rank_min_age_days),
                          (15.0, 0.15, 7.0, 35.0, 3.0))
@@ -162,11 +162,11 @@ class Phase16ServiceTest(unittest.TestCase):
     def test_no_control_arm_and_status_lines(self):
         from polybot import service
         tmp = tempfile.mkdtemp()
-        with _Env(LP_PHASE=None):
+        with _Env(LP_PHASE="16"):
             svc = service.Service(data=tmp, mode="paper", geoblock_fn=lambda: {"blocked": False})
             self.assertEqual(svc.config().phase, 16)
             self.assertIsNone(svc.control_arm())
-        out = "\n".join(service._h18_lines(_h13_events(NOW, hours=10.0), NOW + 36000))
+        out = "\n".join(service._h18_lines(_h13_events(NOW, hours=10.0), NOW + 36000, phase=16))
         self.assertIn("H18: критерии (research/PREREG_H18.md)", out)
         self.assertIn("Вердикт: идёт", out)
 
@@ -176,7 +176,7 @@ class NewRunPhase16Test(v2.NewRunTest):
 
     def test_snapshots_reused_from_phase15_without_control(self):
         with _Env(LP_PHASE=None):
-            data, out = self.run_new_run(phase_a=15, phase_b=8)
+            data, out = self.run_new_run(phase_a=15, phase_b=8, env_extra="LP_PHASE=16\n")
         self.assertEqual(self.rows(os.path.join(data, "paper", "snaps", "rows.jsonl")), "paper")
         self.assertFalse(os.path.exists(os.path.join(data, "paper-control")))
         self.assertEqual(out.count("reused: no warm-up"), 1, out)
