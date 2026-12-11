@@ -280,6 +280,9 @@ PHASE16 = {"min_trades_day": 0.0, "min_side_trades": 0, "min_back_flow": 0.0, "m
            "pos_limit_mult": 1.0, "pos_hard_mult": 1.5,
            "market_loss_usd": 4.0, "event_loss_usd": 6.0, "exit_window_h": 12.0,
            "paper_queue": 2, "test_days": 3.0}
+# H18 v2 (11 Dec, research/PREREG_H18_V2.md): relax the two filters that starved phase 16 of pools
+# (max_price_range 15c -> 25c, max_share 25% -> 35%, max_trades_day 15 -> 25); 48 h paper test.
+PHASE17 = {"max_share": 0.35, "max_price_range": 0.25, "max_trades_day": 25.0, "test_days": 2.0}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -290,12 +293,12 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 16) picks the defaults:
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 17) picks the defaults:
     phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13; phase 14 = phase
-    13 + PHASE14; phase 15 = phase 14 + PHASE15; phase 16 = phase 15 + PHASE16). A resumed
+    13 + PHASE14; phase 15 = phase 14 + PHASE15; phase 16 = phase 15 + PHASE16; phase 17 = phase 16 + PHASE17). A resumed
     run keeps the phase it started with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 16)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 17)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -328,6 +331,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 16:
         for k, v in PHASE16.items():
+            setattr(c, k, v)
+    if c.phase >= 17:
+        for k, v in PHASE17.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -420,6 +426,16 @@ def phase16_config(**kw) -> LPConfig:
     """LPConfig with the H18 settings (phase 15 + PHASE16), for tests and research tools."""
     c = phase15_config(phase=16)
     for k, v in PHASE16.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase17_config(**kw) -> LPConfig:
+    """LPConfig with the H18 v2 settings (phase 16 + PHASE17), for tests and research tools."""
+    c = phase16_config(phase=17)
+    for k, v in PHASE17.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)

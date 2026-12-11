@@ -128,10 +128,10 @@ print(r[-1]["message"]["chat"]["id"] if r and "message" in r[-1] else "")' 2> /d
     [ -d "$DATA/$m" ] && mv "$DATA/$m" "$DATA/$m-archived-$ts"
     # H13 control arm (research/PREREG_H13.md): archived with the main run, so the two arms start together
     [ -d "$DATA/$m-control" ] && mv "$DATA/$m-control" "$DATA/$m-control-archived-$ts"
-    # H13 v2/v3 & H18 (PREREG_H13_V2.md, PREREG_H13_V3.md, PREREG_H18.md): phases 14-16 take their book snapshots by
-    # the rules of phase 13, so a new phase 14+ run keeps the snapshots of an archived phase 13-16 run (and B those
+    # H13 v2/v3 & H18/H18 v2 (PREREG_H13_V2.md..PREREG_H18_V2.md): phases 14-17 take their book snapshots by
+    # the rules of phase 13, so a new phase 14+ run keeps the snapshots of an archived phase 13-17 run (and B those
     # of an archived phase 8 arm for phases 14-15) and quotes at once, without the 24 h warm-up
-    np=$(cfg LP_PHASE); np=${np:-16}
+    np=$(cfg LP_PHASE); np=${np:-17}
     reuse() {   # reuse ARCHIVED NEW LO HI: the snapshots of ARCHIVED when its run.json says phase LO..HI
       local ph
       ph=$(sed -n 's/.*"phase": *\([0-9]*\).*/\1/p' "$1/run.json" 2>/dev/null | head -1)
@@ -140,7 +140,7 @@ print(r[-1]["message"]["chat"]["id"] if r and "message" in r[-1] else "")' 2> /d
         && echo "book snapshots of $1 (phase $ph) reused: no warm-up"
     }
     if [ "$m" = paper ] && [ "$np" -ge 14 ]; then
-      reuse "$DATA/$m-archived-$ts" "$DATA/$m" 13 16
+      reuse "$DATA/$m-archived-$ts" "$DATA/$m" 13 17
       if [ "$np" -lt 16 ]; then
         reuse "$DATA/$m-control-archived-$ts" "$DATA/$m-control" 8 8
       fi
