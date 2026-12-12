@@ -510,7 +510,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -633,15 +633,18 @@ def _h13_lines(data, events_a, now, phase=13):
 
 
 def _h18_lines(events, now, phase=16):
-    """status.md of the H18 paper test (research/PREREG_H18.md, phase 16; PREREG_H18_V2.md, phase 17)."""
+    """status.md of the H18 paper test (PREREG_H18.md phase 16, PREREG_H18_V2.md phase 17, PREREG_H18_V3.md phase 18)."""
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
     v2 = phase >= 17
+    v3 = phase >= 18
     hours = 48.0 if v2 else 72.0
     share_max = 0.40 if v2 else 0.35
     r = lp.h18_report(events, hours=hours, share_max=share_max)
     ok = list(r["checks"].values())
     mark = lambda *i: "✅" if all(ok[k] for k in i) else "❌"
-    title = "H18 v2: критерии (research/PREREG_H18_V2.md)" if v2 else "H18: критерии (research/PREREG_H18.md)"
+    title = ("H18 v3: критерии (research/PREREG_H18_V3.md)" if v3
+             else "H18 v2: критерии (research/PREREG_H18_V2.md)" if v2
+             else "H18: критерии (research/PREREG_H18.md)")
     return [f"## {title}", "",
             (f"Вердикт: идёт, котирует {fmt(r['hours_a'], '{:.1f}')} ч из {hours:g}; до конца ❌ значит «пока не выполнен»"
              if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
