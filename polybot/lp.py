@@ -197,6 +197,13 @@ class LPConfig:
     quiet_lookback_d: float = 7.0      # lookback window in days for the quiet-flow filter
     max_market_cap: float = 0.0        # > 0: exclude markets whose k=1 quote capital exceeds this USD cap
     rank_min_age_days: float = 0.0     # > 0: min market age (days) enforced in rank() so snapshot format stays compatible
+    # H20 (15 Dec, research/PREREG_H20.md): deep quoting + flip-to-maker on Phase 8 weather markets
+    quote_depth_ticks: int = 0         # ticks behind best bid/ask (0 = join touch; H20-D1 = 1, H20-D2 = 2)
+    max_spread_c: float = 0.0          # > 0: only select/quote markets with book spread <= this many cents (H20: 3.0)
+    exit_at_entry_ticks: int = 0       # > 0: when |pos| >= dust_shares, quote ONLY post-only SELL at entry + this many ticks
+    reserve_free_cash_guard: int = 0   # 1: allocate free cash per flat market instead of freezing all markets at exposure >= reserve
+    http_rotate_reqs: int = 5000       # LiveExec: rotate HTTP/2 client before hitting Cloudflare's 10,000 stream limit
+    http_rotate_s: float = 5400.0      # LiveExec: also rotate HTTP/2 client after this many seconds
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -287,6 +294,20 @@ PHASE17 = {"max_share": 0.35, "max_price_range": 0.25, "max_trades_day": 25.0, "
 # "flickering" markets whose spreads widen past 2*v and pull quotes (avg $110 of $136-$145 in phase 17);
 # keep phase 17 pool bounds ($150 quotes, max_share 35%, 48 h paper test) with min_quotable=0.90 and min_comp_levels=2.0.
 PHASE18 = {"min_quotable": 0.90, "min_comp_levels": 2.0}
+# H20 (15 Dec, research/PREREG_H20.md): deep quoting + immediate flip-to-maker on Phase 8 weather markets.
+# Branch A (phase 20, default): D = 1 tick behind touch, 1-3 c spread filter, immediate post-only SELL of held tokens
+# at entry + 1 tick with 12 h timeout then taker close, ranked automatically by M1(D=1), free-cash reserve guard,
+# price-time priority paper queue=3, 48 h paper alongside Branch B (phase 21: H20-D2 at D = 2 ticks).
+PHASE20 = {
+    "quote_depth_ticks": 1, "max_spread_c": 3.0, "exit_at_entry_ticks": 1,
+    "inv_reduce_h": 0.0, "inv_flatten_h": 12.0, "exit_window_h": 12.0,
+    "quote_budget_usd": 150.0, "capital_usd": 175.0, "stop_loss_usd": 25.0, "mtm_stop_usd": 35.0,
+    "pos_limit_mult": 1.0, "pos_hard_mult": 1.5,
+    "reserve_free_cash_guard": 1, "paper_queue": 3, "test_days": 2.0,
+    "control_phase": 21,
+}
+# H20 Branch B (paper control arm): identical to PHASE20 except D = 2 ticks behind touch (ranked by M1(D=2)).
+PHASE21 = {"quote_depth_ticks": 2, "control_phase": 0}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -297,12 +318,11 @@ PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity
 
 
 def from_env(phase=None) -> LPConfig:
-    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 18) picks the defaults:
-    phase N starts from PHASE2..PHASEN (phase 1 from the LPConfig defaults; phase 13 = phase 8 + PHASE13; phase 14 = phase
-    13 + PHASE14; phase 15 = phase 14 + PHASE15; phase 16 = phase 15 + PHASE16; phase 17 = phase 16 + PHASE17;
-    phase 18 = phase 17 + PHASE18). A resumed run keeps the phase it started with (polybot/service.py)."""
+    """Settings from LP_* environment variables. The phase (argument, else LP_PHASE, else 20) picks the defaults:
+    phase N starts from PHASE2..PHASE8, then either PHASE13..PHASE18 (phases 13..18) or PHASE20..PHASE21 (weather H20).
+    A resumed run keeps the phase it started with (polybot/service.py)."""
     c = LPConfig()
-    c.phase = int(phase or os.environ.get("LP_PHASE") or 18)
+    c.phase = int(phase or os.environ.get("LP_PHASE") or 20)
     if c.phase >= 2:
         for k, v in PHASE2.items():
             setattr(c, k, v)
@@ -324,23 +344,29 @@ def from_env(phase=None) -> LPConfig:
     if c.phase >= 8:
         for k, v in PHASE8.items():
             setattr(c, k, v)
-    if c.phase >= 13:
+    if 13 <= c.phase < 20:
         for k, v in PHASE13.items():
             setattr(c, k, v)
-    if c.phase >= 14:
+    if 14 <= c.phase < 20:
         for k, v in PHASE14.items():
             setattr(c, k, v)
-    if c.phase >= 15:
+    if 15 <= c.phase < 20:
         for k, v in PHASE15.items():
             setattr(c, k, v)
-    if c.phase >= 16:
+    if 16 <= c.phase < 20:
         for k, v in PHASE16.items():
             setattr(c, k, v)
-    if c.phase >= 17:
+    if 17 <= c.phase < 20:
         for k, v in PHASE17.items():
             setattr(c, k, v)
-    if c.phase >= 18:
+    if 18 <= c.phase < 20:
         for k, v in PHASE18.items():
+            setattr(c, k, v)
+    if c.phase >= 20:
+        for k, v in PHASE20.items():
+            setattr(c, k, v)
+    if c.phase == 21:
+        for k, v in PHASE21.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -453,6 +479,26 @@ def phase18_config(**kw) -> LPConfig:
     """LPConfig with the H18 v3 settings (phase 17 + PHASE18), for tests and research tools."""
     c = phase17_config(phase=18)
     for k, v in PHASE18.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase20_config(**kw) -> LPConfig:
+    """LPConfig with the H20-D1 settings (phase 8 weather + PHASE20), for tests and research tools."""
+    c = phase8_config(phase=20)
+    for k, v in PHASE20.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase21_config(**kw) -> LPConfig:
+    """LPConfig with the H20-D2 control arm settings (phase 20 + PHASE21), for tests and research tools."""
+    c = phase20_config(phase=21)
+    for k, v in PHASE21.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -662,17 +708,25 @@ def _wx_market(q):
     return wxfair.parse_market(q) is not None
 
 
-def targets(bids, asks, tick, v_c, pos, cap):
-    """YES prices of our bid and ask (None = no order): join the best prices of the other orders, only
-    inside the reward zone, and withdraw the side that would push |YES - NO| beyond the cap."""
+def targets(bids, asks, tick, v_c, pos, cap, depth_ticks=0, max_spread_c=0.0):
+    """YES prices of our bid and ask (None = no order): join the best prices of the other orders (or sit
+    depth_ticks behind the touch when depth_ticks > 0), optionally reject books wider than max_spread_c cents,
+    stay strictly inside the reward zone around the book mid, and withdraw the side that pushes |YES - NO| beyond cap."""
     if not bids or not asks:
         return None, None
     b, a = bids[0][0], asks[0][0]
     if a - b < tick - 1e-9:
         return None, None
-    if ((a - b) / 2) * 100 >= v_c:
+    if max_spread_c > 0 and (a - b) * 100 > max_spread_c + 1e-9:
         return None, None
-    return (b if pos < cap - 1e-9 else None), (a if pos > -cap + 1e-9 else None)
+    mid = (b + a) / 2
+    my_b = round(b - depth_ticks * tick, 6)
+    my_a = round(a + depth_ticks * tick, 6)
+    if my_b < tick - 1e-9 or my_a > 1 - tick + 1e-9:
+        return None, None
+    if (mid - my_b) * 100 >= v_c or (my_a - mid) * 100 >= v_c:
+        return None, None
+    return (my_b if pos < cap - 1e-9 else None), (my_a if pos > -cap + 1e-9 else None)
 
 
 def crosses(trade, bid, ask):
@@ -775,10 +829,10 @@ def _rows(cand, rw, bk, cfg):
             continue
         bids, asks, tick = bk[tok]
         r = rw[c]
-        bid, ask = targets(bids, asks, tick, r["v"], 0.0, 1.0)
+        bid, ask = targets(bids, asks, tick, r["v"], 0.0, 1.0, cfg.quote_depth_ticks, cfg.max_spread_c)
         if bid is None or ask is None:
             continue
-        mid = (bid + ask) / 2
+        mid = (bids[0][0] + asks[0][0]) / 2
         if not cfg.mid_lo <= mid <= cfg.mid_hi:
             continue
         n = r["min"]
@@ -947,18 +1001,18 @@ def select(cfg: LPConfig, now=None, log=print, sleep=time.sleep, clock=time.time
 # phase 2: rolling selection (research/PREREG_PHASE2.md). The same functions run in the bot and in the
 # simulator research/tools/lp_levers.py, so the prediction and the paper test are comparable.
 
-def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85, size_floor=0.0):
-    """(M1 $/day, competitor levels, quote capital $) of quoting max(k x rewards_min_size, size_floor) at the best
-    prices of one book snapshot, or None where we cannot quote (no reward, best prices outside the zone, mid outside
-    [mid_lo, mid_hi]). rw = [rate, v, min]; book = [tick, bids, asks] (YES book, best first)."""
+def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85, size_floor=0.0, depth_ticks=0, max_spread_c=0.0):
+    """(M1 $/day, competitor levels, quote capital $) of quoting max(k x rewards_min_size, size_floor) at
+    depth_ticks behind the touch of one book snapshot, or None where we cannot quote (no reward, outside the zone,
+    spread > max_spread_c, or mid outside [mid_lo, mid_hi]). rw = [rate, v, min]; book = [tick, bids, asks]."""
     rate, v, mn = rw
     if v <= 0 or mn <= 0 or rate <= 0:
         return None
     tick, bids, asks = book
-    b, a = targets(bids, asks, tick, v, 0.0, 1.0)
+    b, a = targets(bids, asks, tick, v, 0.0, 1.0, depth_ticks, max_spread_c)
     if b is None or a is None:
         return None
-    mid = (b + a) / 2
+    mid = (bids[0][0] + asks[0][0]) / 2
     if not mid_lo <= mid <= mid_hi:
         return None
     size = max(k * mn, size_floor)
@@ -983,7 +1037,7 @@ def eligible(meta_c, now, exclude=(), topic=True, category="", min_age_days=0.0,
     return True
 
 
-def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_floor=0.0):
+def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_floor=0.0, depth_ticks=0, max_spread_c=0.0):
     """One snapshot -> {cond: [m1 at k = 1..kmax, capital at k = 1..kmax, competitor levels]} for the markets of
     `conds` we can quote there; the others are absent (M1 0, 0 competitor levels)."""
     out = {}
@@ -991,7 +1045,7 @@ def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_flo
         r, bk = rw.get(c), books_by_cond.get(c)
         if not r or not bk:
             continue
-        ev = [evaluate(r, bk, k, mid_lo, mid_hi, size_floor) for k in range(1, kmax + 1)]
+        ev = [evaluate(r, bk, k, mid_lo, mid_hi, size_floor, depth_ticks, max_spread_c) for k in range(1, kmax + 1)]
         if ev[0] is None:
             continue
         out[c] = [[round(e[0], 6) for e in ev], [round(e[2], 4) for e in ev], ev[0][1]]
@@ -1379,7 +1433,8 @@ class SnapStore:
             mid = (bids[0][0] + asks[0][0]) / 2
             books_c[c] = [tick, _trim(bids, mid, rw[c]["v"], "bid"), _trim(asks, mid, rw[c]["v"], "ask")]
         rwl = {c: [rw[c]["rate"], rw[c]["v"], rw[c]["min"]] for c in rw}
-        rows = snap_rows(rwl, books_c, ok, cfg.kmax, cfg.mid_lo, cfg.mid_hi, cfg.size_floor)
+        rows = snap_rows(rwl, books_c, ok, cfg.kmax, cfg.mid_lo, cfg.mid_hi, cfg.size_floor,
+                         cfg.quote_depth_ticks, cfg.max_spread_c)
         touch = {}
         for c in rows:
             tick, bids, asks = books_c[c]
@@ -1642,11 +1697,21 @@ class PaperExec:
             return sum(z for p, z in levels if p >= price - 1e-9)
         return sum(z for p, z in levels if p <= price + 1e-9)
 
+    @staticmethod
+    def depth_exact(levels, price):
+        """Displayed size strictly at `price` (price-time priority queue at our level, queue=3)."""
+        return sum(z for p, z in levels if abs(p - price) <= 1e-9)
+
+    def _book_depth(self, levels, side, price):
+        return self.depth_exact(levels, price) if self.qmodel == 3 else self.depth_at(levels, side, price)
+
     def observe(self, cond, bids, asks, ts=None):
         """queue=1: the book of the other orders now. Every resting order of the market records the displayed size at
         its price and better, applied (in time order with the trades) as an upper bound of the queue in front of it:
         orders ahead that were cancelled leave the queue. Only a bound below the ones already known is kept.
-        queue=2: every book is recorded; a trade meets the displayed size of the latest book BOOK_GUARD_S before it."""
+        queue=2: every book is recorded; a trade meets the displayed size at our price and better in the latest book
+        BOOK_GUARD_S before it. queue=3 (H20): exact level size at our price, while strict price-through sweeps
+        fill our order in full."""
         if not self.qmodel:
             return
         ts = self.clock() if ts is None else ts
@@ -1654,8 +1719,8 @@ class PaperExec:
         for o in self.orders.values():
             if o["mkt"] != cond:
                 continue
-            d = self.depth_at(bids if o["side"] == "bid" else asks, o["side"], o["price"])
-            if self.qmodel == 2:
+            d = self._book_depth(bids if o["side"] == "bid" else asks, o["side"], o["price"])
+            if self.qmodel in (2, 3):
                 o["obs"].append((ts, d))
                 while len(o["obs"]) > 1 and o["obs"][1][0] < ts - self.OBS_KEEP_S:   # the tape lags a few minutes
                     o["ahead"] = o["obs"].pop(0)[1]
@@ -1670,14 +1735,14 @@ class PaperExec:
         self.orders[oid] = {"mkt": m["cond"], "side": side, "price": price, "rem": size, "t": self.clock(), "sell": sell}
         if self.qmodel:
             b = self.books.get(m["cond"])
-            self.orders[oid].update(ahead=self.depth_at(b[0] if side == "bid" else b[1], side, price) if b else 0.0,
+            self.orders[oid].update(ahead=self._book_depth(b[0] if side == "bid" else b[1], side, price) if b else 0.0,
                                     obs=[])
         return oid
 
     def _queue_at(self, o, ts):
-        """queue=1: apply the book bounds recorded up to ts to the order's queue in front. queue=2: the displayed size
-        at the order's price and better in the latest book at least BOOK_GUARD_S before ts (at placement when none)."""
-        if self.qmodel == 2:
+        """queue=1: apply the book bounds recorded up to ts to the order's queue in front. queue=2/3: the displayed
+        size in the latest book at least BOOK_GUARD_S before ts (at placement when none)."""
+        if self.qmodel in (2, 3):
             while o["obs"] and o["obs"][0][0] <= ts - self.BOOK_GUARD_S:
                 o["ahead"] = o["obs"].pop(0)[1]
             return o["ahead"]
@@ -1741,8 +1806,14 @@ class PaperExec:
                 if self.guard is not None and not self.guard(ts, hit, o["price"]):
                     self.skipped += 1
                     continue
-                ahead = o.get("d0", 0.0) if self.qmodel else 0.0
-                q = min(o["rem"], max(0.0, sz - ahead))
+                y = px if oi == 0 else 1 - px
+                through = (y < o["price"] - 1e-9) if hit == "bid" else (y > o["price"] + 1e-9)
+                if self.qmodel == 3 and through:
+                    ahead = 0.0
+                    q = o["rem"]
+                else:
+                    ahead = o.get("d0", 0.0) if self.qmodel else 0.0
+                    q = min(o["rem"], max(0.0, sz - ahead))
                 if q <= 1e-9:                           # the queue in front took the whole trade
                     continue
                 o["rem"] -= q
@@ -1796,27 +1867,107 @@ class PaperExec:
         await self.cancel_all()
 
 
+_CONN_ERR = re.compile(
+    r"ConnectionTerminated|RemoteProtocolError|LocalProtocolError|TransportError|"
+    r"ReadError|WriteError|ConnectError|PoolTimeout|GOAWAY|last_stream_id|BrokenPipe|ConnectionReset", re.I)
+
+
 class LiveExec:
     """Real post-only BUY orders through the official SDK (polymarket-client)."""
 
     in_book = True
 
-    def __init__(self, client, log=print, wallet=None):
+    def __init__(self, client, log=print, wallet=None, client_factory=None, rotate_reqs=5000, rotate_s=5400.0,
+                 clock=time.time):
         self.c, self.log = client, log
         self.wallet = wallet              # the funder (proxy) address: data-api positions of the whole wallet
+        self._factory = client_factory
+        self._rotate_reqs, self._rotate_s, self._clock = rotate_reqs, rotate_s, clock
+        self._reqs = 0
+        self._client_t = clock()
+        self._rot_lock = asyncio.Lock()
+        self.rotations = 0
+        self.needs_reconcile = False
         self.ours = {}                    # order id -> [cond, side, price, size, matched]
         self.seen = set()
         self.counted = {}                 # (trade id, order id) -> contracts counted, until the trade fails or the run ends
         self.since = str(int(time.time()))
         self.last_reject = None           # phase 8: the exchange's reason of the last refused order (an error)
 
+    @staticmethod
+    def _is_conn_err(exc):
+        return bool(_CONN_ERR.search(repr(exc)))
+
+    async def _rotate(self, reason="proactive", force=False) -> bool:
+        """Recreate the underlying HTTP/2 SDK client before Cloudflare's 10,000-stream GOAWAY or after a transport drop.
+        Tolerates objects built without __init__ (tests, research tools): no factory = no rotation."""
+        factory = getattr(self, "_factory", None)
+        if factory is None:
+            return False
+        lock = getattr(self, "_rot_lock", None)
+        if lock is None:
+            lock = self._rot_lock = asyncio.Lock()
+        clock = getattr(self, "_clock", time.time)
+        async with lock:
+            rreqs, rs = getattr(self, "_rotate_reqs", 0), getattr(self, "_rotate_s", 0.0)
+            if not force and (rreqs <= 0 or getattr(self, "_reqs", 0) < rreqs) and (
+                    rs <= 0 or clock() - getattr(self, "_client_t", 0.0) < rs):
+                return False
+            new_c = await factory()
+            old_c, self.c = self.c, new_c
+            self._reqs = 0
+            self._client_t = clock()
+            self.rotations = getattr(self, "rotations", 0) + 1
+            self.log(f"http client rotated ({reason}, rotation #{self.rotations})")
+            try:
+                if hasattr(old_c, "close"):
+                    await old_c.close()
+            except Exception:
+                pass
+            return True
+
+    async def _safe_rotate(self, reason="connection error") -> bool:
+        try:
+            return await self._rotate(reason, force=True)
+        except Exception as e:
+            self.log(f"http client rotation failed: {e!r:.150}")
+            return False
+
+    async def maybe_rotate(self):
+        self._reqs = getattr(self, "_reqs", 0) + 1
+        if getattr(self, "_factory", None) is None:
+            return
+        rreqs, rs = getattr(self, "_rotate_reqs", 0), getattr(self, "_rotate_s", 0.0)
+        clock = getattr(self, "_clock", time.time)
+        if ((rreqs > 0 and self._reqs >= rreqs) or
+                (rs > 0 and clock() - getattr(self, "_client_t", 0.0) >= rs)):
+            try:
+                await self._rotate("limit")
+            except Exception as e:
+                self.log(f"http client rotation failed: {e!r:.150}")
+
+    async def _retry_read(self, fn):
+        """Run an idempotent SDK read call with proactive rotation and one retry after a connection reset."""
+        await self.maybe_rotate()
+        try:
+            return await fn()
+        except Exception as e:
+            if self._is_conn_err(e) and await self._safe_rotate("connection error"):
+                return await fn()
+            raise
+
     @classmethod
-    async def create(cls, private_key, wallet, relayer_key, relayer_address, log=print):
+    async def create(cls, private_key, wallet, relayer_key, relayer_address, log=print,
+                     rotate_reqs=5000, rotate_s=5400.0):
         from polymarket import AsyncSecureClient
         from polymarket.auth import RelayerApiKey
         api_key = RelayerApiKey(key=relayer_key, address=relayer_address) if relayer_key and relayer_address else None
-        return cls(await AsyncSecureClient.create(private_key=private_key, wallet=wallet or None, api_key=api_key), log,
-                   wallet=wallet or None)
+
+        async def make():
+            return await AsyncSecureClient.create(private_key=private_key, wallet=wallet or None, api_key=api_key)
+
+        return cls(await make(), log, wallet=wallet or None, client_factory=make,
+                   rotate_reqs=rotate_reqs, rotate_s=rotate_s)
 
     async def place(self, m, side, price, size, sell=False):
         """Post-only limit order. side "bid" = BUY YES at price, "ask" = BUY NO at 1 - price; with sell=True the side
@@ -1825,6 +1976,7 @@ class LiveExec:
             token, paid = (m["yes"], price) if side == "ask" else (m["no"], round(1 - price, 4))
         else:
             token, paid = (m["yes"], price) if side == "bid" else (m["no"], round(1 - price, 4))
+        await self.maybe_rotate()
         try:
             r = await self.c.place_limit_order(token_id=token, price=str(paid), size=str(size),
                                                side="SELL" if sell else "BUY", post_only=True)
@@ -1833,6 +1985,9 @@ class LiveExec:
                 self.log(f"place rejected: {e!r:.200}")      # refused by the exchange (e.g. not enough balance)
                 self.last_reject = f"{e!r:.200}"
                 return None
+            self.needs_reconcile = True
+            if self._is_conn_err(e):
+                await self._safe_rotate("connection error")
             self.log(f"place failed with unknown outcome: {e!r}; cancelling every order in the market")
             await self._cancel_market(m["cond"])
             return None
@@ -1849,24 +2004,35 @@ class LiveExec:
                 await self.c.cancel_market_orders(market=cond)
                 return
             except Exception as e:
+                if self._is_conn_err(e):
+                    await self._safe_rotate("connection error")
                 self.log(f"cancel_market_orders failed: {e!r}")
                 await asyncio.sleep(0.5 * (attempt + 1))
 
     async def cancel(self, m, oid):
+        await self.maybe_rotate()
         try:
             await self.c.cancel_order(order_id=oid)
             return "one"                  # canceled, or already filled / expired: either way it no longer rests
         except Exception as e:
+            self.needs_reconcile = True
+            if self._is_conn_err(e):
+                await self._safe_rotate("connection error")
             self.log(f"cancel failed with unknown outcome: {e!r}; cancelling every order in the market")
             await self._cancel_market(m["cond"])
             return "market"
 
     async def cancel_all(self):
-        try:
-            r = await self.c.cancel_all()
-            self.log(f"cancel_all: {len(r.canceled)} canceled, {len(r.not_canceled)} not canceled")
-        except Exception as e:
-            self.log(f"cancel_all failed: {e!r}")
+        await self.maybe_rotate()
+        for attempt in range(2):
+            try:
+                r = await self.c.cancel_all()
+                self.log(f"cancel_all: {len(r.canceled)} canceled, {len(r.not_canceled)} not canceled")
+                return
+            except Exception as e:
+                if attempt == 0 and self._is_conn_err(e) and await self._safe_rotate("connection error"):
+                    continue
+                self.log(f"cancel_all failed: {e!r}")
 
     async def fills(self, markets):
         """Our maker fills from the account trade list; each (trade, our order) pair is counted once.
@@ -1877,7 +2043,9 @@ class LiveExec:
         (the excess is logged and skipped)."""
         out = []
         try:
-            async for t in self.c.list_account_trades(after=self.since).iter_items():
+            items = await self._retry_read(
+                lambda: self._collect_trades())
+            for t in items:
                 failed = str(getattr(t, "status", "")).upper().endswith("FAILED")
                 for mo in t.maker_orders:
                     key = (t.id, mo.order_id)
@@ -1911,6 +2079,9 @@ class LiveExec:
         except Exception as e:
             self.log(f"trade list failed: {e!r}")
         return out
+
+    async def _collect_trades(self):
+        return [t async for t in self.c.list_account_trades(after=self.since).iter_items()]
 
     @staticmethod
     def asset_type(token):
@@ -1947,7 +2118,7 @@ class LiveExec:
         """USDC of the wallet (on-chain balance; resting orders do not lock it on chain); fresh: refreshed first."""
         if fresh:
             await self.refresh("COLLATERAL")
-        b = await self.c.get_balance_allowance(asset_type="COLLATERAL")
+        b = await self._retry_read(lambda: self.c.get_balance_allowance(asset_type="COLLATERAL"))
         return b.balance / 1e6
 
     async def balances(self, m, fresh=False):
@@ -1957,7 +2128,7 @@ class LiveExec:
             kind = self.asset_type(tok)
             if fresh:
                 await self.refresh(kind, tok)
-            b = await self.c.get_balance_allowance(asset_type=kind, token_id=tok)
+            b = await self._retry_read(lambda k=kind, t=tok: self.c.get_balance_allowance(asset_type=k, token_id=t))
             out.append(b.balance / 1e6)
         return tuple(out)
 
@@ -2019,6 +2190,7 @@ class LiveExec:
             floor = max(floor, math.ceil(low / tick - 1e-9) * tick)
         dec = max(2, len(f"{tick:.6f}".rstrip("0").split(".")[1]))
         try:
+            await self.maybe_rotate()
             before = await self.balances(m, fresh=True)
             shares = math.floor(min(size, before[k]) * 100 + 1e-9) / 100
             if shares < 1e-9:
@@ -2027,6 +2199,9 @@ class LiveExec:
             r = await self.c.place_market_order(token_id=token, side="SELL", shares=f"{shares:.2f}",
                                                 min_price=f"{floor:.{dec}f}", order_type="FAK")
         except Exception as e:
+            if self._is_conn_err(e):
+                await self._safe_rotate("connection error")
+                self.needs_reconcile = True
             self.log(f"closing order failed: {e!r}")
             return None
         if not getattr(r, "ok", False):
@@ -2085,10 +2260,14 @@ class LiveExec:
             top = min(top, math.floor(high * 100 + 1e-9) / 100)
         amount = max(self.MIN_TAKE_USD, int(size * pay * 100 + 1e-6) / 100)
         try:
+            await self.maybe_rotate()
             before = await self.balances(m, fresh=True)
             r = await self.c.place_market_order(token_id=token, side="BUY", amount=f"{amount:.2f}",
                                                 max_price=f"{top:.2f}", order_type="FAK")
         except Exception as e:
+            if self._is_conn_err(e):
+                await self._safe_rotate("connection error")
+                self.needs_reconcile = True
             self.log(f"closing order failed: {e!r}")
             return None
         if not getattr(r, "ok", False):
@@ -2143,27 +2322,30 @@ class LiveExec:
 
     async def reward_pct(self):
         try:
-            return dict(await self.c.get_reward_percentages())
+            return dict(await self._retry_read(lambda: self.c.get_reward_percentages()))
         except Exception as e:
             self.log(f"reward percentages failed: {e!r}")
             return None
 
     async def scoring(self, oids):
         try:
-            return await self.c.get_orders_scoring(order_ids=list(oids)) if oids else {}
+            return await self._retry_read(lambda: self.c.get_orders_scoring(order_ids=list(oids))) if oids else {}
         except Exception as e:
             self.log(f"orders scoring failed: {e!r}")
             return None
 
     async def earnings(self, day):
         try:
-            out = {}
-            async for e in self.c.list_user_earnings_for_day(date=day).iter_items():
-                out[e.condition_id] = out.get(e.condition_id, 0.0) + float(e.earnings)
-            return out
+            return await self._retry_read(lambda: self._collect_earnings(day))
         except Exception as e:
             self.log(f"earnings for {day} failed: {e!r}")
             return None
+
+    async def _collect_earnings(self, day):
+        out = {}
+        async for e in self.c.list_user_earnings_for_day(date=day).iter_items():
+            out[e.condition_id] = out.get(e.condition_id, 0.0) + float(e.earnings)
+        return out
 
     def start_heartbeat(self):
         """Exchange-side dead-man switch: if heartbeats stop (process or server dies), Polymarket cancels
@@ -2175,6 +2357,7 @@ class LiveExec:
         hb = ""
         while True:
             try:
+                await self.maybe_rotate()
                 try:
                     r = await self.c.send_order_heartbeat(heartbeat_id=hb)
                 except OrderHeartbeatMismatchError as e:
@@ -2183,6 +2366,8 @@ class LiveExec:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if self._is_conn_err(e) and await self._safe_rotate("heartbeat connection error"):
+                    continue
                 self.log(f"heartbeat error: {e!r}")
             await asyncio.sleep(5)
 
@@ -2220,6 +2405,8 @@ class MarketState:
         self.exit_since = None                          # phase 2: left the portfolio (or lost its reward) at this time
         self.pos_since = None                           # phase 2: since when |YES - NO| >= dust_shares
         self.lots = []                                  # phase 3 (inv_fifo): [ts, signed YES - NO quantity], oldest first
+        self.entry_lots = []                            # H20: [ts, signed YES - NO quantity, yes_price], oldest first
+        self.exit_reason = ""                           # H20: reason exit_since was set
         self.flatten_retry_at = 0.0                     # no taker close before this time (the last one did not fill)
         self.cool = {"bid": 0.0, "ask": 0.0}            # phase 4: a side is not re-quoted to grow before this time
         self.mk_usd = 0.0                               # phase 4: dollars of the 600 s markouts of this market's fills
@@ -2242,17 +2429,36 @@ class MarketState:
         except Exception:
             self.end_ts = None
 
-    def lot_update(self, ts, dq):
+    def lot_update(self, ts, dq, price=None):
         """Position change dq (YES - NO) at ts: the same direction as the lots adds a lot; the opposite direction
         consumes the oldest lots first, and what is left over opens a lot the other way."""
-        while abs(dq) > 1e-9 and self.lots and self.lots[0][1] * dq < 0:
-            take = min(abs(dq), abs(self.lots[0][1]))
+        rem_dq = dq
+        while abs(rem_dq) > 1e-9 and self.lots and self.lots[0][1] * rem_dq < 0:
+            take = min(abs(rem_dq), abs(self.lots[0][1]))
             self.lots[0][1] += take if self.lots[0][1] < 0 else -take
-            dq += -take if dq > 0 else take
+            rem_dq += -take if rem_dq > 0 else take
             if abs(self.lots[0][1]) < 1e-9:
                 self.lots.pop(0)
-        if abs(dq) > 1e-9:
-            self.lots.append([ts, dq])
+        if abs(rem_dq) > 1e-9:
+            self.lots.append([ts, rem_dq])
+        rem_e = dq
+        while abs(rem_e) > 1e-9 and self.entry_lots and self.entry_lots[0][1] * rem_e < 0:
+            take = min(abs(rem_e), abs(self.entry_lots[0][1]))
+            self.entry_lots[0][1] += take if self.entry_lots[0][1] < 0 else -take
+            rem_e += -take if rem_e > 0 else take
+            if abs(self.entry_lots[0][1]) < 1e-9:
+                self.entry_lots.pop(0)
+        if abs(rem_e) > 1e-9:
+            self.entry_lots.append([ts, rem_e, price])
+
+    def avg_entry_yes(self):
+        """Size-weighted average entry price in YES terms of current open lots, or None if unavailable."""
+        num = den = 0.0
+        for _, q, p in self.entry_lots:
+            if p is not None and abs(q) > 1e-9:
+                num += abs(q) * float(p)
+                den += abs(q)
+        return (num / den) if den > 1e-9 else None
 
     def aged_qty(self, now, age_s):
         """Contracts of the position held at least age_s (FIFO lots)."""
@@ -2454,6 +2660,7 @@ class LPTest:
                 s = self.st.get(e.get("mkt"))
                 if s is not None and s.exit_since is None:
                     s.exit_since = e["ts"]
+                    s.exit_reason = e.get("reason", "")
                 continue
             if ev == "retired":
                 if self.st.pop(e["mkt"], None) is not None:
@@ -2484,7 +2691,8 @@ class LPTest:
                 continue
             if ev in ("fill", "flatten"):
                 s.book_fill(e["side"], e["price"], e["size"], sell=bool(e.get("sell")), fee=e.get("fee", 0.0))
-                s.lot_update(e.get("fill_ts", e.get("ts", 0.0)), e["size"] if e["side"] == "bid" else -e["size"])
+                s.lot_update(e.get("fill_ts", e.get("ts", 0.0)), e["size"] if e["side"] == "bid" else -e["size"],
+                             price=None if e.get("sell") else e.get("price"))
                 n += ev == "fill"
             elif ev == "unfill":                        # a fill whose trade failed on chain (live)
                 s.book_fill(e["side"], e["price"], -e["size"], sell=bool(e.get("sell")))
@@ -2536,6 +2744,7 @@ class LPTest:
             s.yes, s.no = yes, no
             if abs(s.pos()) < self.cfg.dust_shares and self.cfg.inv_fifo:
                 s.lots = []
+                s.entry_lots = []
 
     def apply_fill(self, f):
         s = self.st[f["mkt"]]
@@ -2543,7 +2752,8 @@ class LPTest:
         a["fills"] += 1
         a["contracts"] += f["size"]
         s.book_fill(f["side"], f["price"], f["size"], sell=bool(f.get("sell")))
-        s.lot_update(f["ts"], f["size"] if f["side"] == "bid" else -f["size"])
+        s.lot_update(f["ts"], f["size"] if f["side"] == "bid" else -f["size"],
+                     price=None if f.get("sell") else f.get("price"))
         if f["order"] in s.inflight:                    # phase 8: a cancelled order filled after all
             s.inflight[f["order"]][1] -= f["size"]
         s.last_fill = self.clock()
@@ -2624,6 +2834,7 @@ class LPTest:
                 continue
             if s.exit_since is not None:
                 s.exit_since = None
+                s.exit_reason = ""
                 back.append(c)
             if abs(s.m["N"] - m["N"]) > 1e-9:
                 resized.append(c)
@@ -2631,6 +2842,7 @@ class LPTest:
         for c, s in self.st.items():
             if c not in want and s.exit_since is None:
                 s.exit_since = now
+                s.exit_reason = "rebalance"
                 retired.append(c)
         self.target = set(want)
         self.last_rebalance = now
@@ -2681,6 +2893,35 @@ class LPTest:
         else:
             return none
         return {"bid": round(max(px, tick), 6), "ask": None}, {"bid": q, "ask": 0.0}
+
+    def _entry_exit_quotes(self, s, ob, oa, now=None):
+        """H20 flip-to-maker exit: quote ONLY the reducing post-only SELL side at entry + exit_at_entry_ticks
+        ticks of profit, clamped so it never crosses the opposing touch (never chasing the mid down)."""
+        pos = s.pos()
+        none = ({"bid": None, "ask": None}, {"bid": 0.0, "ask": 0.0})
+        if abs(pos) < self.cfg.dust_shares:
+            return none
+        if now is not None and self._past_hold(s, now):
+            return none
+        entry = s.avg_entry_yes()
+        if entry is None:
+            return self._exit_quotes(s, ob, oa, now)
+        tick = s.m.get("tick") or 0.01
+        d = self.cfg.exit_at_entry_ticks * tick
+        q = round(abs(pos), 2)
+        if pos > 0:
+            target = math.ceil((entry + d) / tick - 1e-9) * tick
+            floor = (ob[0][0] + tick) if ob else tick
+            px = round(min(max(target, floor), 1 - tick), 6)
+            if ob and px <= ob[0][0] + 1e-9:
+                return none
+            return {"bid": None, "ask": px}, {"bid": 0.0, "ask": q}
+        target = math.floor((entry - d) / tick + 1e-9) * tick
+        ceil_px = (oa[0][0] - tick) if oa else (1 - tick)
+        px = round(max(min(target, ceil_px), tick), 6)
+        if oa and px >= oa[0][0] - 1e-9:
+            return none
+        return {"bid": px, "ask": None}, {"bid": q, "ask": 0.0}
 
     def _past_hold(self, s, now):
         """Phase 6: the weather market is at or past hold_until_h of its measured day (no more quotes)."""
@@ -2747,7 +2988,7 @@ class LPTest:
             return
         s.wait = None
         s.book_fill(side, r["price"], r["size"], sell=bool(r.get("sell")), fee=r.get("fee", 0.0))
-        s.lot_update(now, r["size"] if side == "bid" else -r["size"])
+        s.lot_update(now, r["size"] if side == "bid" else -r["size"], price=None if r.get("sell") else r["price"])
         mid = s.mid if s.mid is not None else r["price"]
         # cost against the mid: buying YES above it ("bid") or selling YES (buying NO) below it ("ask"), plus the fee
         loss = r["size"] * ((r["price"] - mid) if side == "bid" else (mid - r["price"])) + r.get("fee", 0.0)
@@ -2812,6 +3053,31 @@ class LPTest:
 
     # ---- the loop
 
+    @staticmethod
+    def _wallet_short(s, yes, no):
+        far = lambda w, t: t - w > max(1.0, 0.1 * abs(t))
+        return far(yes, s.yes) or far(no, s.no)
+
+    async def _poll_fills(self, now):
+        for f in await self.ex.fills([s.m for s in self.st.values()]):
+            if f["mkt"] not in self.st:
+                continue
+            if f.get("reversal"):                       # live: a counted trade failed on chain
+                self.apply_unfill(f)
+                s = self.st[f["mkt"]]
+                cur = s.orders.get(f["side"])
+                res = await self.ex.cancel(s.m, f["order"])   # the order may rest again: it is not quoted any more
+                if cur and cur[0] == f["order"]:
+                    s.note_cancelled(cur, now)
+                    s.orders[f["side"]] = None
+                if res == "market":
+                    for o in s.orders.values():
+                        if o:
+                            s.note_cancelled(o, now)
+                    s.orders = {"bid": None, "ask": None}
+                continue
+            self.apply_fill(f)
+
     async def step(self, now, cfgs):
         w = int(now // self.cfg.window_s)               # close the window before anything of this step is counted
         if self.win is None:
@@ -2831,9 +3097,34 @@ class LPTest:
             except Exception as e:
                 self.log(f"fair value refresh failed: {e!r:.200}")
         bk = await asyncio.to_thread(self.books_fn, [s.m["yes"] for s in self.st.values()])
-        reserve = self.cfg.capital_usd - self.cfg.quote_budget_usd
-        over = sum(s.exposure() + (s.locked() if self.cfg.reserve_counts_pairs else 0.0)
-                   for s in self.st.values()) >= reserve
+        live_early_fills = self.cfg.phase >= 20 and getattr(self.ex, "in_book", False)
+        if live_early_fills:
+            await self._poll_fills(now)
+            if getattr(self.ex, "needs_reconcile", False):
+                self.ex.needs_reconcile = False
+                await self.reconcile()
+        over, over_mkts = False, set()
+        if self.cfg.reserve_free_cash_guard:
+            inv_usd = sum(s.exposure() + (s.locked() if self.cfg.reserve_counts_pairs else 0.0)
+                          for s in self.st.values())
+            avail = max(0.0, self.cfg.capital_usd + min(0.0, self.pnl()) - inv_usd - 5.0)
+            active = [(c, s) for c, s in self.st.items()
+                      if s.exit_since is None and not (self.cfg.sell_to_reduce and abs(s.pos()) >= self.cfg.dust_shares)]
+            active.sort(key=lambda kv: (
+                0 if any(kv[1].orders.values()) else 1,
+                -float(kv[1].m.get("m1_usd_day") or 0.0) / max(float(kv[1].m.get("quote_cap") or 1.0), 1e-9),
+                kv[0],
+            ))
+            for c, s in active:
+                need = float(s.m.get("quote_cap") or s.m["N"])
+                if avail >= need - 1e-9:
+                    avail -= need
+                else:
+                    over_mkts.add(c)
+        else:
+            reserve = self.cfg.capital_usd - self.cfg.quote_budget_usd
+            over = sum(s.exposure() + (s.locked() if self.cfg.reserve_counts_pairs else 0.0)
+                       for s in self.st.values()) >= reserve
         sample = now - self.last_sample >= self.cfg.sample_s
         for cond, s in list(self.st.items()):
             b = bk.get(s.m["yes"])
@@ -2886,7 +3177,8 @@ class LPTest:
             cap = self.cfg.pos_limit_mult * s.m["N"]
             if s.mid is not None and self.cfg.pos_limit_usd < 1e8:
                 cap = min(cap, self.cfg.pos_limit_usd / max(s.mid, 1 - s.mid))
-            if over:
+            over_c = (cond in over_mkts) if self.cfg.reserve_free_cash_guard else over
+            if over_c:
                 cap = min(cap, abs(s.pos()))           # capital guard: no side may grow the position
             exiting = aged = False
             if p2:
@@ -2903,22 +3195,30 @@ class LPTest:
                        "mid out of range" if s.mid is not None and not self.cfg.exit_mid_lo <= s.mid <= self.cfg.exit_mid_hi else None)
                 if s.exit_since is None and why:
                     s.exit_since = now
+                    s.exit_reason = why
                     self.j.write("exit", mkt=cond, reason=why, hours_left=round(s.hours_left(now), 3), mid=s.mid)
                 exiting = s.exit_since is not None
                 if abs(s.pos()) < self.cfg.dust_shares:
                     s.pos_since = None
                     if self.cfg.inv_fifo:
                         s.lots = []
+                        s.entry_lots = []
                 elif self.cfg.inv_fifo:
                     s.pos_since = s.lots[0][0] if s.lots else now
                 elif s.pos_since is None:
                     s.pos_since = now
                 aged = (self.cfg.inv_reduce_h > 0 and s.pos_since is not None
                         and now - s.pos_since >= self.cfg.inv_reduce_h * 3600)
-            if exiting or aged:
+            urgent_exit = exiting and s.exit_reason not in ("", "rebalance")
+            flip_exit = (p2 and self.cfg.exit_at_entry_ticks > 0
+                         and abs(s.pos()) >= self.cfg.dust_shares and not urgent_exit)
+            if flip_exit:
+                want, size = self._entry_exit_quotes(s, ob, oa, now)
+            elif exiting or aged:
                 want, size = self._exit_quotes(s, ob, oa, now)
             else:
-                want = dict(zip(("bid", "ask"), targets(ob, oa, tick, c["v"], s.pos(), cap)))
+                want = dict(zip(("bid", "ask"), targets(ob, oa, tick, c["v"], s.pos(), cap,
+                                                        self.cfg.quote_depth_ticks, self.cfg.max_spread_c)))
                 size = {"bid": s.m["N"], "ask": s.m["N"]}
                 if p2 and self.cfg.reduce_improve_always and abs(s.pos()) >= self.cfg.dust_shares:
                     red = "ask" if s.pos() > 0 else "bid"
@@ -2989,6 +3289,9 @@ class LPTest:
                     if sell[side] and getattr(self.ex, "in_book", False) and hasattr(self.ex, "balances"):
                         try:                               # phase 8 (2 Dec live): sell what the wallet holds
                             yes, no = await self._balances(s.m)
+                            if self._wallet_short(s, yes, no):
+                                await self._poll_fills(now)
+                                yes, no = await self._balances(s.m)
                         except Exception as e:
                             self.log(f"balance read failed before a sale: {e!r:.150}")
                             continue
@@ -3015,7 +3318,9 @@ class LPTest:
                 elif fv_edge is not None and abs(fv_edge) >= self.cfg.fv_pull and fv_edge * s.pos() < 0 \
                         and now >= s.flatten_retry_at:
                     due = "fair value against the position"
-                elif exiting and now - s.exit_since >= self.cfg.exit_window_h * 3600:
+                elif exiting and now - s.exit_since >= (
+                        min(self.cfg.exit_window_h, 1.0)
+                        if urgent_exit and self.cfg.exit_at_entry_ticks > 0 else self.cfg.exit_window_h) * 3600:
                     due = "exit window"
                 elif exiting and self.cfg.exit_at_end and s.hours_left(now) < self.cfg.exit_flatten_h:
                     due = "end near"
@@ -3033,7 +3338,7 @@ class LPTest:
             if sample:
                 my_b = s.orders["bid"][1] if s.orders["bid"] else None
                 my_a = s.orders["ask"][1] if s.orders["ask"] else None
-                sz = s.m["N"] if not (exiting or aged) else max((o[3] for o in s.orders.values() if o), default=0.0)
+                sz = s.m["N"] if not (exiting or aged or flip_exit) else max((o[3] for o in s.orders.values() if o), default=0.0)
                 frac = m1_fraction(ob, oa, my_b, my_a, sz, c["v"], c["min"])
                 # competitors seen in the book: price levels and resting size of other orders inside the zone
                 lv = [(p, z) for p, z in ob if s.mid is not None and 0 <= (s.mid - p) * 100 < c["v"] and z + 1e-9 >= c["min"]]
@@ -3048,24 +3353,12 @@ class LPTest:
                 x = self.st.get(c)                      # or without orders)
                 return x is not None and (self.cfg.phase < 6 or (x.exit_since is None and any(x.orders.values())))
             self.win_cap.append(sum(float(self.st[c].m.get("quote_cap") or 0.0) for c in self.target if quoting(c)))
-        for f in await self.ex.fills([s.m for s in self.st.values()]):
-            if f["mkt"] not in self.st:
-                continue
-            if f.get("reversal"):                       # live: a counted trade failed on chain
-                self.apply_unfill(f)
-                s = self.st[f["mkt"]]
-                cur = s.orders.get(f["side"])
-                res = await self.ex.cancel(s.m, f["order"])   # the order may rest again: it is not quoted any more
-                if cur and cur[0] == f["order"]:
-                    s.note_cancelled(cur, now)
-                    s.orders[f["side"]] = None
-                if res == "market":
-                    for o in s.orders.values():
-                        if o:
-                            s.note_cancelled(o, now)
-                    s.orders = {"bid": None, "ask": None}
-                continue
-            self.apply_fill(f)
+        if not live_early_fills:
+            await self._poll_fills(now)
+        if getattr(self.ex, "needs_reconcile", False):
+            self.ex.needs_reconcile = False
+            await self._poll_fills(now)
+            await self.reconcile()
         self.due_markouts(now)
         for cond, s in self.st.items():
             pairs = min(s.yes, s.no)
@@ -3131,6 +3424,9 @@ class LPTest:
                         continue
                     if self.cfg.equity_stop and hasattr(self.ex, "balances"):
                         y, n = await self._balances(x.m)
+                        if self._wallet_short(x, y, n):
+                            await self._poll_fills(now)
+                            y, n = await self._balances(x.m)
                         self._adopt(x, y, n)                       # phase 8: the tracked position follows the wallet
                     else:
                         y, n = x.yes, x.no
@@ -3613,6 +3909,87 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     return out
 
 
+def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_lo=0.10, fill_ratio_hi=0.50,
+               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=1.5):
+    """H20 paper test (research/PREREG_H20.md, phase 20): deep quoting (D=1) + flip-to-maker on Phase 8 weather
+    markets over `hours` of quoting, alongside Branch B (phase 21, D=2). Checks all 5 PREREG_H20 gates: Net >= $3/day,
+    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 1.5 N."""
+    def _arm_stats(ev):
+        r = phase2(ev, net_per100_min=net_usd_min * 100 / 150.0, hours=hours) if ev else {"verdict": "no data"}
+        starts = [e["ts"] for e in ev if e["event"] == "start"]
+        t0 = min(starts) if starts else None
+        t1 = (t0 + hours * 3600) if t0 is not None else None
+        inside = [e for e in ev if t0 is not None and t0 <= e["ts"] <= t1]
+        errs = [e for e in inside if e["event"] == "error"]
+        net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
+        entry = [e for e in inside if e["event"] == "fill" and not e.get("sell")]
+        exits = [e for e in inside if e["event"] == "fill" and e.get("sell")]
+        flats = [e for e in inside if e["event"] == "flatten"]
+        hrs = r.get("hours", 0.0)
+        days = hrs / 24.0 if hrs else 0.0
+        entry_day = len(entry) / days if days > 1e-6 else None
+        fill_vs_d0 = (entry_day / d0_fills_day) if entry_day is not None and d0_fills_day > 0 else None
+        exit_tot = len(exits) + len(flats)
+        hit = (len(exits) / exit_tot) if exit_tot > 0 else None
+        mk60, n60 = markout_c(ev, 60, t0, t1)
+        mk600, n600 = markout_c(ev, 600, t0, t1)
+        ratio = r.get("reward_actual_over_m1") if r.get("reward_actual_over_m1") is not None else r.get("fact_over_pred")
+        return {
+            "a": r, "hours": hrs, "m1_usd_day": r.get("m1_usd_day"), "m1_per100": r.get("m1_per100"),
+            "net_usd_day": r.get("net_usd_day"), "net_per100": r.get("net_per100"),
+            "m1_ratio": ratio, "fact_over_pred": r.get("fact_over_pred"),
+            "entry_fills": len(entry), "exit_fills": len(exits), "flattens": len(flats),
+            "entry_fills_day": entry_day, "fill_rate_vs_d0": fill_vs_d0, "maker_exit_rate": hit,
+            "mk60_c": mk60, "n60": n60, "mk600_c": mk600, "n600": n600,
+            "max_share": r.get("max_share_last24"),
+            "errors_bot": len(errs) - net_errs, "errors_net": net_errs,
+            "max_pos_n": max_pos_n(inside),
+            "stop": next((e for e in ev if e["event"] == "stop"), None),
+        }
+
+    sa = _arm_stats(events_a or [])
+    sb = _arm_stats(events_b or []) if events_b else None
+    v = lambda x, ok: x is not None and ok(x)
+    checks = {
+        f"net >= ${net_usd_min:g}/day on $150": v(sa["net_usd_day"], lambda x: x >= net_usd_min),
+        f"fill rate {fill_ratio_lo:.0%}-{fill_ratio_hi:.0%} of D=0": (
+            v(sa["fill_rate_vs_d0"], lambda x: fill_ratio_lo <= x <= fill_ratio_hi)),
+        f"M1 ratio >= {ratio_min:g}x model": v(sa["m1_ratio"], lambda x: x >= ratio_min),
+        f"markout 600 s >= {mk600_min:g} c": sa["n600"] > 0 and v(sa["mk600_c"], lambda x: x >= mk600_min),
+        f"bot errors 0, no stop, pos <= {pos_max:g} N": (
+            sa["errors_bot"] == 0 and sa["stop"] is None and sa["max_pos_n"] <= pos_max + 1e-9),
+    }
+    stop = sa["stop"]
+    out = {
+        "a": sa["a"], "hours_a": sa["hours"],
+        "m1_usd_day": sa["m1_usd_day"], "m1_per100": sa["m1_per100"],
+        "net_usd_day": sa["net_usd_day"], "net_per100": sa["net_per100"],
+        "m1_ratio": sa["m1_ratio"], "fact_over_pred": sa["fact_over_pred"],
+        "entry_fills": sa["entry_fills"], "exit_fills": sa["exit_fills"], "flattens": sa["flattens"],
+        "entry_fills_day": sa["entry_fills_day"], "fill_rate_vs_d0": sa["fill_rate_vs_d0"],
+        "maker_exit_rate": sa["maker_exit_rate"],
+        "mk60_c": sa["mk60_c"], "mk600_c": sa["mk600_c"], "n600": sa["n600"],
+        "max_share": sa["max_share"], "errors_bot": sa["errors_bot"], "errors_net": sa["errors_net"],
+        "max_pos_n": sa["max_pos_n"], "stopped": stop.get("reason") if stop else None,
+        "checks": checks,
+    }
+    if sb is not None:
+        out.update(
+            b_hours=sb["hours"], b_m1_usd_day=sb["m1_usd_day"], b_net_usd_day=sb["net_usd_day"],
+            b_entry_fills=sb["entry_fills"], b_entry_fills_day=sb["entry_fills_day"],
+            b_fill_rate_vs_d0=sb["fill_rate_vs_d0"], b_maker_exit_rate=sb["maker_exit_rate"],
+            b_mk60_c=sb["mk60_c"], b_mk600_c=sb["mk600_c"], b_errors=sb["errors_bot"],
+        )
+    if stop is not None:
+        out["verdict"] = f"FAIL: stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
+    elif out["hours_a"] < hours - 0.6:
+        out["verdict"] = f"running: A quoted {out['hours_a']:.1f} h of {hours:g}"
+    else:
+        bad = [k for k, ok in checks.items() if not ok]
+        out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
+    return out
+
+
 def h18_report(events, hours=72.0, m1_min=10.0, trade_min=-5.0, net_usd_min=10.0, net_per100_min=8.0,
                share_max=0.35, pos_max=1.5):
     """H18 paper test (research/PREREG_H18.md, phase 16): quiet-flow diversified liquidity rewards over `hours` of
@@ -3656,6 +4033,87 @@ def h18_report(events, hours=72.0, m1_min=10.0, trade_min=-5.0, net_usd_min=10.0
     return out
 
 
+def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_lo=0.10, fill_ratio_hi=0.50,
+               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=1.5):
+    """H20 paper test (research/PREREG_H20.md, phase 20): deep quoting (D=1) + flip-to-maker on Phase 8 weather
+    markets over `hours` of quoting, alongside Branch B (phase 21, D=2). Checks all 5 PREREG_H20 gates: Net >= $3/day,
+    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 1.5 N."""
+    def _arm_stats(ev):
+        r = phase2(ev, net_per100_min=net_usd_min * 100 / 150.0, hours=hours) if ev else {"verdict": "no data"}
+        starts = [e["ts"] for e in ev if e["event"] == "start"]
+        t0 = min(starts) if starts else None
+        t1 = (t0 + hours * 3600) if t0 is not None else None
+        inside = [e for e in ev if t0 is not None and t0 <= e["ts"] <= t1]
+        errs = [e for e in inside if e["event"] == "error"]
+        net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
+        entry = [e for e in inside if e["event"] == "fill" and not e.get("sell")]
+        exits = [e for e in inside if e["event"] == "fill" and e.get("sell")]
+        flats = [e for e in inside if e["event"] == "flatten"]
+        hrs = r.get("hours", 0.0)
+        days = hrs / 24.0 if hrs else 0.0
+        entry_day = len(entry) / days if days > 1e-6 else None
+        fill_vs_d0 = (entry_day / d0_fills_day) if entry_day is not None and d0_fills_day > 0 else None
+        exit_tot = len(exits) + len(flats)
+        hit = (len(exits) / exit_tot) if exit_tot > 0 else None
+        mk60, n60 = markout_c(ev, 60, t0, t1)
+        mk600, n600 = markout_c(ev, 600, t0, t1)
+        ratio = r.get("reward_actual_over_m1") if r.get("reward_actual_over_m1") is not None else r.get("fact_over_pred")
+        return {
+            "a": r, "hours": hrs, "m1_usd_day": r.get("m1_usd_day"), "m1_per100": r.get("m1_per100"),
+            "net_usd_day": r.get("net_usd_day"), "net_per100": r.get("net_per100"),
+            "m1_ratio": ratio, "fact_over_pred": r.get("fact_over_pred"),
+            "entry_fills": len(entry), "exit_fills": len(exits), "flattens": len(flats),
+            "entry_fills_day": entry_day, "fill_rate_vs_d0": fill_vs_d0, "maker_exit_rate": hit,
+            "mk60_c": mk60, "n60": n60, "mk600_c": mk600, "n600": n600,
+            "max_share": r.get("max_share_last24"),
+            "errors_bot": len(errs) - net_errs, "errors_net": net_errs,
+            "max_pos_n": max_pos_n(inside),
+            "stop": next((e for e in ev if e["event"] == "stop"), None),
+        }
+
+    sa = _arm_stats(events_a or [])
+    sb = _arm_stats(events_b or []) if events_b else None
+    v = lambda x, ok: x is not None and ok(x)
+    checks = {
+        f"net >= ${net_usd_min:g}/day on $150": v(sa["net_usd_day"], lambda x: x >= net_usd_min),
+        f"fill rate {fill_ratio_lo:.0%}-{fill_ratio_hi:.0%} of D=0": (
+            v(sa["fill_rate_vs_d0"], lambda x: fill_ratio_lo <= x <= fill_ratio_hi)),
+        f"M1 ratio >= {ratio_min:g}x model": v(sa["m1_ratio"], lambda x: x >= ratio_min),
+        f"markout 600 s >= {mk600_min:g} c": sa["n600"] > 0 and v(sa["mk600_c"], lambda x: x >= mk600_min),
+        f"bot errors 0, no stop, pos <= {pos_max:g} N": (
+            sa["errors_bot"] == 0 and sa["stop"] is None and sa["max_pos_n"] <= pos_max + 1e-9),
+    }
+    stop = sa["stop"]
+    out = {
+        "a": sa["a"], "hours_a": sa["hours"],
+        "m1_usd_day": sa["m1_usd_day"], "m1_per100": sa["m1_per100"],
+        "net_usd_day": sa["net_usd_day"], "net_per100": sa["net_per100"],
+        "m1_ratio": sa["m1_ratio"], "fact_over_pred": sa["fact_over_pred"],
+        "entry_fills": sa["entry_fills"], "exit_fills": sa["exit_fills"], "flattens": sa["flattens"],
+        "entry_fills_day": sa["entry_fills_day"], "fill_rate_vs_d0": sa["fill_rate_vs_d0"],
+        "maker_exit_rate": sa["maker_exit_rate"],
+        "mk60_c": sa["mk60_c"], "mk600_c": sa["mk600_c"], "n600": sa["n600"],
+        "max_share": sa["max_share"], "errors_bot": sa["errors_bot"], "errors_net": sa["errors_net"],
+        "max_pos_n": sa["max_pos_n"], "stopped": stop.get("reason") if stop else None,
+        "checks": checks,
+    }
+    if sb is not None:
+        out.update(
+            b_hours=sb["hours"], b_m1_usd_day=sb["m1_usd_day"], b_net_usd_day=sb["net_usd_day"],
+            b_entry_fills=sb["entry_fills"], b_entry_fills_day=sb["entry_fills_day"],
+            b_fill_rate_vs_d0=sb["fill_rate_vs_d0"], b_maker_exit_rate=sb["maker_exit_rate"],
+            b_mk60_c=sb["mk60_c"], b_mk600_c=sb["mk600_c"], b_errors=sb["errors_bot"],
+        )
+    if stop is not None:
+        out["verdict"] = f"FAIL: stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
+    elif out["hours_a"] < hours - 0.6:
+        out["verdict"] = f"running: A quoted {out['hours_a']:.1f} h of {hours:g}"
+    else:
+        bad = [k for k, ok in checks.items() if not ok]
+        out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
+    return out
+
+
 def load_events(lp_dir, mode):
     path = os.path.join(lp_dir, f"{mode}.jsonl")
     if not os.path.exists(path):
@@ -3667,15 +4125,17 @@ def load_events(lp_dir, mode):
 # --------------------------------------------------------------------------------------------------
 # CLI entry points (called from polybot/__main__.py)
 
-async def _live_exec():
+async def _live_exec(cfg=None):
     from .config import load_dotenv
     load_dotenv()
     key = os.environ.get("POLYMARKET_PRIVATE_KEY", "").strip()
     if not key:
         raise SystemExit("POLYMARKET_PRIVATE_KEY is not set")
+    cfg = cfg or from_env()
     return await LiveExec.create(key, os.environ.get("FUNDER_ADDRESS", "").strip(),
                                  os.environ.get("POLYMARKET_RELAYER_KEY", "").strip(),
-                                 os.environ.get("POLYMARKET_RELAYER_ADDRESS", "").strip())
+                                 os.environ.get("POLYMARKET_RELAYER_ADDRESS", "").strip(),
+                                 rotate_reqs=cfg.http_rotate_reqs, rotate_s=cfg.http_rotate_s)
 
 
 async def sell_round_trip(ex, m, bids, asks, out=print, books_fn=None, size=5.0, floor=0.10):
@@ -3717,7 +4177,7 @@ async def live_check(cfg, out=print):
         out("   !! " + msg)
     ex = await LiveExec.create(os.environ.get("POLYMARKET_PRIVATE_KEY", ""), os.environ.get("FUNDER_ADDRESS"),
                                os.environ.get("POLYMARKET_RELAYER_KEY"), os.environ.get("POLYMARKET_RELAYER_ADDRESS"),
-                               log=out)
+                               log=out, rotate_reqs=cfg.http_rotate_reqs, rotate_s=cfg.http_rotate_s)
     cond = None
     try:
         b = await ex.c.get_balance_allowance(asset_type="COLLATERAL")

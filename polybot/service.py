@@ -133,7 +133,7 @@ class Service:
 
     def config(self, phase=None):
         """LPConfig of this service: LP_* environment, the phase given (else the forced phase of a control arm, else
-        LP_PHASE or 13), then the overrides of a control arm."""
+        LP_PHASE or 20), then the overrides of a control arm."""
         cfg = lp.from_env(phase=phase or self.force_phase)
         for k, v in self.overrides.items():
             setattr(cfg, k, v)
@@ -180,7 +180,8 @@ class Service:
         """A new live run starts only with the planned capital in the wallet: the reason to refuse, or None."""
         try:
             ex = await lp.LiveExec.create(env("POLYMARKET_PRIVATE_KEY"), env("FUNDER_ADDRESS"),
-                                          env("POLYMARKET_RELAYER_KEY"), env("POLYMARKET_RELAYER_ADDRESS"), log=self.log.info)
+                                          env("POLYMARKET_RELAYER_KEY"), env("POLYMARKET_RELAYER_ADDRESS"), log=self.log.info,
+                                          rotate_reqs=cfg.http_rotate_reqs, rotate_s=cfg.http_rotate_s)
         except Exception as e:
             return f"live client failed to start: {e!r:.200}"
         try:
@@ -293,9 +294,9 @@ class Service:
         await stop.wait()
 
     def control_arm(self):
-        """Arm B of the H13 paper test (research/PREREG_H13.md): when the run's settings name a control phase
-        (control_phase, phase 13 and 14: 8), a second Service in POLYBOT_DATA/paper-control quotes that phase's rules
-        with the same queue fill model as arm A (phase 13: queue=1, phase 14: queue=2), in paper only. None otherwise."""
+        """Arm B of a paired paper test (H13 phases 13-15 -> phase 8; H20 phase 20 -> phase 21 H20-D2): when the
+        run's settings name a control_phase, a second Service in POLYBOT_DATA/paper-control quotes that phase's rules
+        with the same queue fill model as arm A, in paper only. None otherwise."""
         if self.is_control or self.mode != "paper":
             return None
         cfg = self.run_config()
@@ -446,7 +447,8 @@ class Service:
                               lifetime=cfg.paper_lifetime, queue=cfg.paper_queue)
         else:
             ex = await lp.LiveExec.create(env("POLYMARKET_PRIVATE_KEY"), env("FUNDER_ADDRESS"),
-                                          env("POLYMARKET_RELAYER_KEY"), env("POLYMARKET_RELAYER_ADDRESS"), log=self.log.info)
+                                          env("POLYMARKET_RELAYER_KEY"), env("POLYMARKET_RELAYER_ADDRESS"), log=self.log.info,
+                                          rotate_reqs=cfg.http_rotate_reqs, rotate_s=cfg.http_rotate_s)
             ex.start_heartbeat()
         journal = lp.Journal(os.path.join(self.run_dir, f"{self.mode}.jsonl"))
         kw = {}
@@ -510,7 +512,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8, 20: 2, 21: 2}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -534,7 +536,7 @@ def _phase2_lines(events, now, phase=2):
             f"- выходы из рынков {r.get('exits', 0)}, закрытий тейкером {r.get('flattens', 0)} "
             f"({r.get('flatten_contracts', 0):.0f} контрактов, ${r.get('flatten_cost_usd', 0.0):.2f}), рынков завершено {r.get('retired', 0)}",
             f"- простой {fmt(r.get('downtime_h'))} ч; запусков процесса {r.get('process_starts', 0)}; ошибок {r.get('errors', 0)}", ""]
-    if 6 <= phase < 13:                                 # research/PREREG_PHASE6.md: the rules of the early window
+    if (6 <= phase < 13) or phase >= 20:                # early weather window audit (phases 6-8 and H20)
         cfg6 = lp.from_env(phase=phase)
         c6 = lp.phase6_check(events, cfg6)
         win = (f"до {cfg6.wx_window_end_h:g} ч" if phase >= 7 else f"{cfg6.wx_window_start_h:g}…{cfg6.wx_window_end_h:g} ч")
@@ -657,13 +659,60 @@ def _h18_lines(events, now, phase=16):
             f"{r['errors_bot']} ({r['errors_net']}); {r['max_pos_n']:.1f} N | ≤ {share_max:.0%}; 0; ≤ 1.5 N | {mark(3, 4, 5)} |", ""]
 
 
-def _live_lines(events):
-    """status.md of a live phase 8 run: the wallet and, by UTC day, the model's M1 against the rewards paid, the 600 s
-    markout and the fills (research/PREREG_PHASE8.md, criteria 1-3)."""
+def _h20_lines(data, events_a, now, phase=20):
+    """status.md of the H20 paper test (research/PREREG_H20.md, phase 20 H20-D1 vs control arm phase 21 H20-D2)."""
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    cdir = os.path.join(data, CONTROL_RUN)
+    events_b = lp.load_events(cdir, "paper")
+    r = lp.h20_report(events_a, events_b, hours=48.0)
+    ok = list(r["checks"].values())
+    mark = lambda i: "✅" if ok[i] else "❌"
+    out = ["## H20 (D=1): критерии (research/PREREG_H20.md)", "",
+           (f"Вердикт: идёт, A котирует {fmt(r['hours_a'], '{:.1f}')} ч из 48; до конца ❌ значит «пока не выполнен»"
+            if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
+           "| # | Критерий | Сейчас | Порог | |", "|---|---|---|---|---|",
+           f"| 1 | Нетто (M1 + торговля) на $150 | **${fmt(r['net_usd_day'])}/день** | ≥ $3/день | {mark(0)} |",
+           f"| 2 | Входы от D=0 (exit hit rate) | {fmt(r['fill_rate_vs_d0'], '{:.0%}')} ({fmt(r['entry_fills_day'], '{:.1f}')}/д, "
+           f"exit hit {fmt(r['maker_exit_rate'], '{:.0%}')}) | 10%–50% от D=0 | {mark(1)} |",
+           f"| 3 | M1 факт / модель | {fmt(r['m1_ratio'])}× (M1 ${fmt(r['m1_usd_day'])}/д) | ≥ 0.6× | {mark(2)} |",
+           f"| 4 | Markout 600 с | {fmt(r['mk600_c'], '{:+.2f}')} ц (60 с {fmt(r['mk60_c'], '{:+.2f}')} ц, n={r['n600']}) | ≥ −1.5 ц | {mark(3)} |",
+           f"| 5 | Ошибки бота (API); стоп; позиция | {r['errors_bot']} ({r['errors_net']}); {'стоп' if r['stopped'] else 'нет'}; "
+           f"{r['max_pos_n']:.1f} N | 0; нет; ≤ 1.5 N | {mark(4)} |", ""]
+    cst = _read_json(os.path.join(cdir, "service_status.json"), {}) or {}
+    crun = _read_json(os.path.join(cdir, "run.json"), {}) or {}
+    out += ["## Ветка B (контроль H20-D2: погода, D=2 тика, flip-to-maker)", ""]
+    if not cst and not crun:
+        return out + ["- ещё не запускалась", ""]
+    age = now - cst["ts"] if cst.get("ts") else None
+    line = f"- состояние: {cst.get('phase', '—')}" + (f" — {cst['detail']}" if cst.get("detail") else "")
+    if age is None or age > 180:
+        line += f" (❌ статус не обновлялся {_ago(age)})"
+    if crun.get("started"):
+        el = (now - crun["started"]) / 3600
+        tot = crun["test_days"] * 24
+        line += (f"; котирует с {time.strftime('%m-%d %H:%M UTC', time.gmtime(crun['started']))}, "
+                 f"прошло {min(el, tot):.1f} ч из {tot:.0f}" + (", завершён" if crun.get("completed") else ""))
+    else:
+        ws = _read_json(os.path.join(cdir, "snaps", "state.json"), {}) or {}
+        if ws:
+            line += f"; прогрев: снимок {ws.get('window', 0)} из {ws.get('need', 0)}"
+    out.append(line)
+    if events_b:
+        out += [f"- нетто **${fmt(r.get('b_net_usd_day'))}/день** (против D=1: **${fmt(r['net_usd_day'])}/день**), "
+                f"M1 ${fmt(r.get('b_m1_usd_day'))}/день; входы {fmt(r.get('b_entry_fills_day'), '{:.1f}')}/день "
+                f"({fmt(r.get('b_fill_rate_vs_d0'), '{:.0%}')} от D=0), exit hit {fmt(r.get('b_maker_exit_rate'), '{:.0%}')}",
+                f"- markout 60 с {fmt(r.get('b_mk60_c'), '{:+.2f}')} ц, 600 с {fmt(r.get('b_mk600_c'), '{:+.2f}')} ц; "
+                f"ошибок бота {r.get('b_errors', 0)}"]
+    return out + [""]
+
+
+def _live_lines(events, phase=8):
+    """status.md of a live run: the wallet and, by UTC day, the model's M1 against the rewards paid, the 600 s
+    markout and the fills."""
     r = lp.live_money(events)
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
     d_eq = (r["equity"] - r["equity0"]) if r["equity"] is not None and r["equity0"] is not None else None
-    out = ["## Live: деньги (фаза 8)", "",
+    out = [f"## Live: деньги (фаза {phase})", "",
            f"- кошелёк (USDC + позиции по mid): на старте ${fmt(r['equity0'])}, сейчас ${fmt(r['equity'])}, "
            f"изменение ${fmt(d_eq)} (награды входят, когда выплачены)",
            f"- выплачено наград за полные дни ${fmt(r['paid'])} против M1 модели ${fmt(r['m1_paid_days'])}: "
@@ -732,12 +781,14 @@ def render_status(data, now=None, log_lines=50):
     events = lp.load_events(run_dir, mode)
     if mode == "paper" and 13 <= cfg.phase <= 15:
         out += _h13_lines(data, events, now, phase=cfg.phase)
-    elif mode == "paper" and cfg.phase >= 16:
+    elif mode == "paper" and 16 <= cfg.phase <= 18:
         out += _h18_lines(events, now, phase=cfg.phase)
+    elif mode == "paper" and cfg.phase >= 20:
+        out += _h20_lines(data, events, now, phase=cfg.phase)
     if events and cfg.phase >= 2:
         out += _phase2_lines(events, now, phase=cfg.phase)
     if events and mode == "live" and cfg.phase >= 8:
-        out += _live_lines(events)
+        out += _live_lines(events, phase=cfg.phase)
     elif events:
         qcap = sum(float(m.get("quote_cap") or 0.0) for m in markets.values()) or None
         r = lp.phase1(events, m1_per_100_min=cfg.m1_per_100_min, quote_cap_usd=qcap)
