@@ -15,8 +15,8 @@ DAY = 86400
 
 
 class Phase18ConfigTest(unittest.TestCase):
-    def test_phase18_is_the_default(self):
-        with _Env(LP_PHASE=None, LP_CAPITAL_USD=None, LP_QUOTE_BUDGET_USD=None, LP_MAX_TRADES_DAY=None,
+    def test_phase18_config(self):
+        with _Env(LP_PHASE="18", LP_CAPITAL_USD=None, LP_QUOTE_BUDGET_USD=None, LP_MAX_TRADES_DAY=None,
                   LP_MAX_PRICE_RANGE=None, LP_MAX_MARKET_CAP=None, LP_MAX_SHARE=None, LP_STOP_LOSS_USD=None,
                   LP_TEST_DAYS=None, LP_MIN_QUOTABLE=None, LP_MIN_COMP_LEVELS=None):
             c = lp.from_env()
@@ -95,7 +95,7 @@ class Phase18ServiceTest(unittest.TestCase):
     def test_service_and_status_lines(self):
         from polybot import service
         tmp = tempfile.mkdtemp()
-        with _Env(LP_PHASE=None):
+        with _Env(LP_PHASE="18"):
             svc = service.Service(data=tmp, mode="paper", geoblock_fn=lambda: {"blocked": False})
             self.assertEqual(svc.config().phase, 18)
             self.assertIsNone(svc.control_arm())
@@ -110,7 +110,7 @@ class NewRunPhase18Test(v2.NewRunTest):
 
     def test_snapshots_reused_from_phase17_without_control(self):
         with _Env(LP_PHASE=None):
-            data, out = self.run_new_run(phase_a=17, phase_b=8)
+            data, out = self.run_new_run(phase_a=17, phase_b=8, env_extra="LP_PHASE=18\n")
         self.assertEqual(self.rows(os.path.join(data, "paper", "snaps", "rows.jsonl")), "paper")
         self.assertFalse(os.path.exists(os.path.join(data, "paper-control")))
         self.assertEqual(out.count("reused: no warm-up"), 1, out)
