@@ -294,15 +294,17 @@ PHASE17 = {"max_share": 0.35, "max_price_range": 0.25, "max_trades_day": 25.0, "
 # "flickering" markets whose spreads widen past 2*v and pull quotes (avg $110 of $136-$145 in phase 17);
 # keep phase 17 pool bounds ($150 quotes, max_share 35%, 48 h paper test) with min_quotable=0.90 and min_comp_levels=2.0.
 PHASE18 = {"min_quotable": 0.90, "min_comp_levels": 2.0}
-# H20 (15 Dec, research/PREREG_H20.md): deep quoting + immediate flip-to-maker on Phase 8 weather markets.
-# Branch A (phase 20, default): D = 1 tick behind touch, 1-3 c spread filter, immediate post-only SELL of held tokens
-# at entry + 1 tick with 12 h timeout then taker close, ranked automatically by M1(D=1), free-cash reserve guard,
-# price-time priority paper queue=3, 48 h paper alongside Branch B (phase 21: H20-D2 at D = 2 ticks).
+# H20 (15 Dec, research/PREREG_H20.md; v1.1 hotfix 17 Dec): deep quoting + immediate flip-to-maker on Phase 8
+# weather markets. Branch A (phase 20, default): D = 1 tick behind touch, 1-4 c spread filter (4c buffer),
+# min_comp_levels=2.0 and min_quotable=0.9 to drop flickering 0-comp markets, pos_hard_mult=2.0 / inflight_s=60s
+# to prevent 3-min single-side bans on 1-tick shifts, immediate post-only SELL at entry + 1 tick (12 h timeout),
+# free-cash reserve guard, price-time priority paper queue=3, 48 h paper alongside Branch B (phase 21: H20-D2).
 PHASE20 = {
-    "quote_depth_ticks": 1, "max_spread_c": 3.0, "exit_at_entry_ticks": 1,
+    "quote_depth_ticks": 1, "max_spread_c": 4.0, "exit_at_entry_ticks": 1,
+    "min_comp_levels": 2.0, "min_quotable": 0.9,
     "inv_reduce_h": 0.0, "inv_flatten_h": 12.0, "exit_window_h": 12.0,
     "quote_budget_usd": 150.0, "capital_usd": 175.0, "stop_loss_usd": 25.0, "mtm_stop_usd": 35.0,
-    "pos_limit_mult": 1.0, "pos_hard_mult": 1.5,
+    "pos_limit_mult": 1.0, "pos_hard_mult": 2.0, "inflight_s": 60.0,
     "reserve_free_cash_guard": 1, "paper_queue": 3, "test_days": 2.0,
     "control_phase": 21,
 }
@@ -731,12 +733,13 @@ def targets(bids, asks, tick, v_c, pos, cap, depth_ticks=0, max_spread_c=0.0):
 
 def crosses(trade, bid, ask):
     """Does a public taker trade (outcome_index, side, price) trade through our YES bid / ask?
-    Returns "bid", "ask" or None. Same convention as research/tools/h10_backtest.py."""
+    Returns "bid", "ask" or None. Uses 1e-4 tolerance so Polymarket /v2/trades USDC division jitter
+    (e.g. 0.6699999196 -> 0.3300000804 vs bid 0.33) still matches exact-cent touch orders."""
     oi, side, px = trade
     buy_yes, y = (side == "B", px) if oi == 0 else (side != "B", 1 - px)
-    if buy_yes and ask is not None and y >= ask - 1e-9:
+    if buy_yes and ask is not None and y >= ask - 1e-4:
         return "ask"
-    if not buy_yes and bid is not None and y <= bid + 1e-9:
+    if not buy_yes and bid is not None and y <= bid + 1e-4:
         return "bid"
     return None
 
@@ -1807,7 +1810,7 @@ class PaperExec:
                     self.skipped += 1
                     continue
                 y = px if oi == 0 else 1 - px
-                through = (y < o["price"] - 1e-9) if hit == "bid" else (y > o["price"] + 1e-9)
+                through = (y < o["price"] - 1e-4) if hit == "bid" else (y > o["price"] + 1e-4)
                 if self.qmodel == 3 and through:
                     ahead = 0.0
                     q = o["rem"]
@@ -2507,11 +2510,18 @@ class MarketState:
         m = self.mark if self.mark is not None else self.mid
         return self.cash + (self.yes * m + self.no * (1 - m) if m is not None else 0.0)
 
-    def note_cancelled(self, cur, now):
-        """Phase 8: a cancelled order may still fill (a trade matched before the cancel, reported later). Orders that
-        sell the token held cannot grow |YES - NO| and are not kept."""
+    def note_cancelled(self, cur, now, ob=None, oa=None):
+        """Phase 8 / H20 v1.1: a cancelled order may still fill (a trade matched before the cancel, reported later).
+        Orders that sell the token held cannot grow |YES - NO| and are not kept. When ob/oa are provided (normal
+        deep-quote re-price where cancel succeeded cleanly), orders cancelled because the market moved strictly AWAY
+        from them (best bid > cancelled bid price, or best ask < cancelled ask price) were never reached and carry
+        zero late-fill risk."""
         if cur and not (len(cur) > 4 and cur[4]):
             side = "bid" if self.orders.get("bid") is cur else "ask" if self.orders.get("ask") is cur else None
+            if side == "bid" and ob and ob[0][0] > cur[1] + 1e-9:
+                return
+            if side == "ask" and oa and oa[0][0] < cur[1] - 1e-9:
+                return
             if side:
                 self.inflight[cur[0]] = [side, float(cur[3]), now]
 
@@ -3271,11 +3281,15 @@ class LPTest:
                 resize = (cur[3] < size[side] - 1e-9 if was_sell else abs(cur[3] - size[side]) > 1e-9) if cur else False
                 if cur and (want[side] is None or abs(cur[1] - want[side]) > 1e-9 or resize or was_sell != sell[side]):
                     res = await self.ex.cancel(s.m, cur[0])
-                    for o in (list(s.orders.values()) if res == "market" else [cur]):
-                        s.note_cancelled(o, now)
                     if res == "market":
+                        for o in list(s.orders.values()):
+                            s.note_cancelled(o, now)
                         s.orders = {"bid": None, "ask": None}
                     else:
+                        if self.cfg.quote_depth_ticks > 0:
+                            s.note_cancelled(cur, now, ob=ob, oa=oa)
+                        else:
+                            s.note_cancelled(cur, now)
                         s.orders[side] = None
                     self.j.write("cancel", mkt=cond, side=side, price=cur[1], scope=res)
                     self._a(cond)["cancels"] += 1
@@ -3910,10 +3924,10 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
 
 
 def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_lo=0.10, fill_ratio_hi=0.50,
-               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=1.5):
+               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=2.0):
     """H20 paper test (research/PREREG_H20.md, phase 20): deep quoting (D=1) + flip-to-maker on Phase 8 weather
     markets over `hours` of quoting, alongside Branch B (phase 21, D=2). Checks all 5 PREREG_H20 gates: Net >= $3/day,
-    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 1.5 N."""
+    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 2 N."""
     def _arm_stats(ev):
         r = phase2(ev, net_per100_min=net_usd_min * 100 / 150.0, hours=hours) if ev else {"verdict": "no data"}
         starts = [e["ts"] for e in ev if e["event"] == "start"]
@@ -4034,10 +4048,10 @@ def h18_report(events, hours=72.0, m1_min=10.0, trade_min=-5.0, net_usd_min=10.0
 
 
 def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_lo=0.10, fill_ratio_hi=0.50,
-               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=1.5):
+               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=2.0):
     """H20 paper test (research/PREREG_H20.md, phase 20): deep quoting (D=1) + flip-to-maker on Phase 8 weather
     markets over `hours` of quoting, alongside Branch B (phase 21, D=2). Checks all 5 PREREG_H20 gates: Net >= $3/day,
-    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 1.5 N."""
+    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 2 N."""
     def _arm_stats(ev):
         r = phase2(ev, net_per100_min=net_usd_min * 100 / 150.0, hours=hours) if ev else {"verdict": "no data"}
         starts = [e["ts"] for e in ev if e["event"] == "start"]

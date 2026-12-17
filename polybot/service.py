@@ -677,7 +677,7 @@ def _h20_lines(data, events_a, now, phase=20):
            f"| 3 | M1 факт / модель | {fmt(r['m1_ratio'])}× (M1 ${fmt(r['m1_usd_day'])}/д) | ≥ 0.6× | {mark(2)} |",
            f"| 4 | Markout 600 с | {fmt(r['mk600_c'], '{:+.2f}')} ц (60 с {fmt(r['mk60_c'], '{:+.2f}')} ц, n={r['n600']}) | ≥ −1.5 ц | {mark(3)} |",
            f"| 5 | Ошибки бота (API); стоп; позиция | {r['errors_bot']} ({r['errors_net']}); {'стоп' if r['stopped'] else 'нет'}; "
-           f"{r['max_pos_n']:.1f} N | 0; нет; ≤ 1.5 N | {mark(4)} |", ""]
+           f"{r['max_pos_n']:.1f} N | 0; нет; ≤ 2 N | {mark(4)} |", ""]
     cst = _read_json(os.path.join(cdir, "service_status.json"), {}) or {}
     crun = _read_json(os.path.join(cdir, "run.json"), {}) or {}
     out += ["## Ветка B (контроль H20-D2: погода, D=2 тика, flip-to-maker)", ""]

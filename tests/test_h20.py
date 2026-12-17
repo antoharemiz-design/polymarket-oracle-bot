@@ -37,23 +37,24 @@ class Phase20ConfigTest(unittest.TestCase):
                   LP_QUOTE_DEPTH_TICKS=None, LP_MAX_SPREAD_C=None, LP_EXIT_AT_ENTRY_TICKS=None):
             c = lp.from_env()
         self.assertEqual(c.phase, 20)
-        self.assertEqual((c.quote_depth_ticks, c.max_spread_c, c.exit_at_entry_ticks), (1, 3.0, 1))
+        self.assertEqual((c.quote_depth_ticks, c.max_spread_c, c.exit_at_entry_ticks), (1, 4.0, 1))
         self.assertEqual((c.inv_reduce_h, c.inv_flatten_h, c.exit_window_h), (0.0, 12.0, 12.0))
         self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.mtm_stop_usd),
                          (150.0, 175.0, 25.0, 35.0))
-        self.assertEqual((c.pos_limit_mult, c.pos_hard_mult, c.reserve_free_cash_guard), (1.0, 1.5, 1))
+        self.assertEqual((c.pos_limit_mult, c.pos_hard_mult, c.inflight_s, c.reserve_free_cash_guard), (1.0, 2.0, 60.0, 1))
         self.assertEqual((c.paper_queue, c.test_days, c.control_phase), (3, 2.0, 21))
         # Weather Phase 8 inheritance — NO H13/H18 leaks
         self.assertEqual((c.weather_only, c.wx_window_on, c.wx_window_start_h, c.wx_window_end_h, c.wx_kinds),
                          (1, 1, -72.0, -24.0, "highest"))
         self.assertEqual((c.skip_topics, c.max_trades_day, c.max_price_range, c.flow_charge_c), ("", 0.0, 0.0, 0.0))
-        self.assertEqual((c.min_trades_day, c.min_quotable, c.min_rate_usd, c.lookback_h, c.rebalance_h),
-                         (0.0, 0.0, 10.0, 1.0, 0.5))
+        self.assertEqual((c.min_trades_day, c.min_quotable, c.min_comp_levels, c.min_rate_usd, c.lookback_h, c.rebalance_h),
+                         (0.0, 0.9, 2.0, 10.0, 1.0, 0.5))
 
     def test_phase21_control_arm_d2(self):
         c21 = lp.phase21_config()
-        self.assertEqual((c21.phase, c21.quote_depth_ticks, c21.control_phase, c21.max_spread_c),
-                         (21, 2, 0, 3.0))
+        self.assertEqual((c21.phase, c21.quote_depth_ticks, c21.control_phase, c21.max_spread_c,
+                          c21.pos_hard_mult, c21.inflight_s, c21.min_comp_levels, c21.min_quotable),
+                         (21, 2, 0, 4.0, 2.0, 60.0, 2.0, 0.9))
         with _Env(LP_PHASE="21"):
             e21 = lp.from_env()
         self.assertEqual((e21.phase, e21.quote_depth_ticks, e21.control_phase), (21, 2, 0))
@@ -63,30 +64,36 @@ class DepthAndSpreadFilterTest(unittest.TestCase):
     def test_targets_depth_and_max_spread(self):
         # 2c spread: mid 0.50 -> D=0 (0.49/0.51), D=1 (0.48/0.52), D=2 (0.47/0.53) inside v=4.5c
         b1, a1 = ([(0.49, 20.0)], [(0.51, 20.0)])
-        self.assertEqual(lp.targets(b1, a1, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=3.0), (0.48, 0.52))
-        self.assertEqual(lp.targets(b1, a1, 0.01, 4.5, 0.0, 20.0, depth_ticks=2, max_spread_c=3.0), (0.47, 0.53))
-        # 3c spread (0.48..0.51): mid=0.495 -> D=1 is 0.47 / 0.52 -> dist 2.5c < 4.5c -> accepted
-        b3, a3 = ([(0.48, 20.0)], [(0.51, 20.0)])
-        self.assertEqual(lp.targets(b3, a3, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=3.0), (0.47, 0.52))
-        # 4c spread (0.48..0.52) -> rejected by 1-3c filter
+        self.assertEqual(lp.targets(b1, a1, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=4.0), (0.48, 0.52))
+        self.assertEqual(lp.targets(b1, a1, 0.01, 4.5, 0.0, 20.0, depth_ticks=2, max_spread_c=4.0), (0.47, 0.53))
+        # 4c spread (0.48..0.52): mid=0.50 -> D=1 is 0.47/0.53 (dist 3.0c < 4.5c), D=2 is 0.46/0.54 (dist 4.0c < 4.5c)
         b4, a4 = ([(0.48, 20.0)], [(0.52, 20.0)])
-        self.assertEqual(lp.targets(b4, a4, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=3.0), (None, None))
+        self.assertEqual(lp.targets(b4, a4, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=4.0), (0.47, 0.53))
+        self.assertEqual(lp.targets(b4, a4, 0.01, 4.5, 0.0, 20.0, depth_ticks=2, max_spread_c=4.0), (0.46, 0.54))
+        # 5c spread (0.48..0.53) -> rejected by 1-4c filter
+        b5, a5 = ([(0.48, 20.0)], [(0.53, 20.0)])
+        self.assertEqual(lp.targets(b5, a5, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=4.0), (None, None))
         # 3c spread with D=3 (0.45..0.54, dist 4.5c >= v=4.5c) -> rejected outside zone
-        self.assertEqual(lp.targets(b3, a3, 0.01, 4.5, 0.0, 20.0, depth_ticks=3, max_spread_c=3.0), (None, None))
+        b3, a3 = ([(0.48, 20.0)], [(0.51, 20.0)])
+        self.assertEqual(lp.targets(b3, a3, 0.01, 4.5, 0.0, 20.0, depth_ticks=3, max_spread_c=4.0), (None, None))
 
-    def test_weather_ranking_uses_m1_at_depth_d(self):
-        # TIGHT (1c spread, low competition): M1(D=1) is high; WIDE3 (3c spread, crowded): M1(D=0) could look ok
-        # or M1(D=1) is crushed; WIDE4 (4c spread): excluded completely by max_spread_c=3.0.
+    def test_weather_ranking_uses_m1_at_depth_d_and_drops_flicker(self):
+        # TIGHT (1c spread, >=2 comp): high M1(D=1); WIDE4 (4c spread, crowded);
+        # WIDE5 (5c spread): excluded by max_spread_c=4.0; FLICK (0-1 comp or 50% empty): dropped by min_comp/quotable.
         q1 = "Will the highest temperature in Paris be 5°C on January 17?"
         q2 = "Will the highest temperature in Paris be 6°C on January 17?"
         q3 = "Will the highest temperature in Paris be 7°C on January 17?"
-        rw = {c: {"rate": 20.0, "v": 4.5, "min": 20.0} for c in ("TIGHT", "WIDE3", "WIDE4")}
+        q4 = "Will the highest temperature in Paris be 8°C on January 17?"
+        rw = {c: {"rate": 20.0, "v": 4.5, "min": 20.0} for c in ("TIGHT", "WIDE4", "WIDE5", "FLICK")}
+        rw["FLICK"]["rate"] = 50.0
         books = {
             "YTIGHT": ([(0.49, 20.0), (0.48, 20.0)], [(0.50, 20.0), (0.51, 20.0)], 0.01),
-            "YWIDE3": ([(0.48, 200.0), (0.47, 200.0)], [(0.51, 200.0), (0.52, 200.0)], 0.01),
-            "YWIDE4": ([(0.48, 20.0)], [(0.52, 20.0)], 0.01),
+            "YWIDE4": ([(0.48, 200.0), (0.47, 200.0)], [(0.52, 200.0), (0.53, 200.0)], 0.01),
+            "YWIDE5": ([(0.48, 20.0), (0.47, 20.0)], [(0.53, 20.0), (0.54, 20.0)], 0.01),
+            "YFLICK": ([(0.49, 20.0)], [(0.51, 5.0)], 0.01),  # only 1 comp >= min_size=20
         }
-        gamma = lambda cs: _wx_gamma([("TIGHT", q1, "EP"), ("WIDE3", q2, "EP"), ("WIDE4", q3, "EP")])
+        gamma = lambda cs: _wx_gamma([("TIGHT", q1, "EP"), ("WIDE4", q2, "EP"),
+                                      ("WIDE5", q3, "EP"), ("FLICK", q4, "EP")])
 
         cfg20 = lp.phase20_config(lp_dir=tempfile.mkdtemp(), quote_budget_usd=30.0)
         st20 = lp.SnapStore(cfg20, log=lambda *a: None, clock=Clock(NOW),
@@ -96,13 +103,12 @@ class DepthAndSpreadFilterTest(unittest.TestCase):
         st20.take(NOW)
         chosen20, sm20 = st20.rank(NOW)
         self.assertEqual([m["cond"] for m in chosen20], ["TIGHT"])
-        self.assertEqual(sm20["available_markets"], 2)  # WIDE4 filtered out by spread > 3c
+        self.assertEqual(sm20["available_markets"], 2)  # WIDE5 (>4c) and FLICK (<2 comp) both excluded
 
-        # Verify SnapStore computes M1(D=1) for phase 20 and M1(D=2) for phase 21
         e_d1 = lp.evaluate([20.0, 4.5, 20.0], [0.01, books["YTIGHT"][0], books["YTIGHT"][1]], 1,
-                           depth_ticks=1, max_spread_c=3.0)
+                           depth_ticks=1, max_spread_c=4.0)
         e_d2 = lp.evaluate([20.0, 4.5, 20.0], [0.01, books["YTIGHT"][0], books["YTIGHT"][1]], 1,
-                           depth_ticks=2, max_spread_c=3.0)
+                           depth_ticks=2, max_spread_c=4.0)
         self.assertAlmostEqual(chosen20[0]["m1_usd_day"], e_d1[0], places=3)
         self.assertGreater(e_d1[0], e_d2[0])
 
@@ -115,6 +121,117 @@ class DepthAndSpreadFilterTest(unittest.TestCase):
         chosen21, _ = st21.rank(NOW)
         self.assertEqual([m["cond"] for m in chosen21], ["TIGHT"])
         self.assertAlmostEqual(chosen21[0]["m1_usd_day"], e_d2[0], places=3)
+
+
+class H20V11FixesTest(unittest.TestCase):
+    def test_1tick_reprice_oscillation_and_crash_sweep_2n_protection(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase20_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        cur = {"bk": ([(0.48, 50.0)], [(0.50, 50.0)], 0.01)}
+        ex = lp.PaperExec(trades_fn=lambda c: [], every_s=0.0, lifetime=1, queue=cfg.paper_queue, clock=clk)
+        j = lp.Journal(os.path.join(tmp, "p.jsonl"), clock=clk)
+        m = {"cond": "C1", "yes": "YC1", "no": "NC1", "N": 20.0, "v": 4.5, "min": 20.0, "rate": 20.0,
+             "tick": 0.01, "mid": 0.49, "quote_cap": 20.0,
+             "q": "Will the highest temperature in Paris be 5°C on January 17?"}
+        t = lp.LPTest(cfg, ex, j, [m], books_fn=lambda ts: {"YC1": cur["bk"]}, log=lambda *a: None, clock=clk)
+        cfgs = {"C1": {"v": 4.5, "min": 20.0, "rate": 20.0}}
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertEqual((t.st["C1"].orders["bid"][1], t.st["C1"].orders["ask"][1]), (0.47, 0.51))
+
+        # 1) Moved-away cancels (0.48 -> 0.49 on bid, 0.50 -> 0.51 on ask) do NOT inflate inflight;
+        #    normal 1-tick oscillation keeps both sides standing on every step (0% odd).
+        seq = [(5, 0.49, 0.50, 0.48, 0.51), (10, 0.48, 0.50, 0.47, 0.51),
+               (15, 0.48, 0.51, 0.47, 0.52), (20, 0.49, 0.51, 0.48, 0.52),
+               (85, 0.48, 0.50, 0.47, 0.51)]
+        for dt_s, bb, ba, eb, ea in seq:
+            cur["bk"] = ([(bb, 50.0)], [(ba, 50.0)], 0.01)
+            clk.t = NOW + dt_s
+            asyncio.run(t.step(clk.t, cfgs))
+            self.assertEqual((t.st["C1"].orders["bid"][1], t.st["C1"].orders["ask"][1]), (eb, ea))
+
+        # 2) Genuine crash sweep downward (0.48 -> 0.47 -> 0.46 within 10s, touching 0.47 then 0.46)
+        #    MUST still track both cancelled bids in inflight and pause the 3rd bid to cap risk <= 2N=40!
+        cur["bk"] = ([(0.47, 50.0)], [(0.49, 50.0)], 0.01)
+        clk.t += 5
+        asyncio.run(t.step(clk.t, cfgs))
+        cur["bk"] = ([(0.46, 50.0)], [(0.48, 50.0)], 0.01)
+        clk.t += 5
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertEqual(t.st["C1"].inflight_sizes(clk.t, cfg.inflight_s)[0], 40.0)
+        self.assertIsNone(t.st["C1"].orders["bid"])
+        j.close()
+
+    def test_failed_cancel_market_scope_still_tracks_inflight_even_when_moved_away(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase20_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        cur = {"bk": ([(0.48, 50.0)], [(0.50, 50.0)], 0.01)}
+
+        class FailCancelEx(lp.PaperExec):
+            async def cancel(self, m, oid):
+                await super().cancel(m, oid)
+                return "market"
+
+        ex = FailCancelEx(trades_fn=lambda c: [], every_s=0.0, lifetime=1, queue=cfg.paper_queue, clock=clk)
+        j = lp.Journal(os.path.join(tmp, "pm.jsonl"), clock=clk)
+        m = {"cond": "C1", "yes": "YC1", "no": "NC1", "N": 20.0, "v": 4.5, "min": 20.0, "rate": 20.0,
+             "tick": 0.01, "mid": 0.49, "quote_cap": 20.0,
+             "q": "Will the highest temperature in Paris be 5°C on January 17?"}
+        t = lp.LPTest(cfg, ex, j, [m], books_fn=lambda ts: {"YC1": cur["bk"]}, log=lambda *a: None, clock=clk)
+        cfgs = {"C1": {"v": 4.5, "min": 20.0, "rate": 20.0}}
+        asyncio.run(t.step(clk.t, cfgs))
+        cur["bk"] = ([(0.49, 50.0)], [(0.50, 50.0)], 0.01)
+        clk.t += 5
+        asyncio.run(t.step(clk.t, cfgs))
+        # Because res == "market", unknown cancel outcome STILL conservatively records cancelled bid + ask
+        self.assertEqual(t.st["C1"].inflight_sizes(clk.t, cfg.inflight_s), (20.0, 20.0))
+        j.close()
+
+    def test_4c_spread_respects_reward_zone_v(self):
+        # 4c spread (0.48..0.52): D=1 places 0.47/0.53 (3.0c from mid 0.50) -> inside v=4.5c, outside v=2.5c
+        b, a = ([(0.48, 20.0)], [(0.52, 20.0)])
+        self.assertEqual(lp.targets(b, a, 0.01, 4.5, 0.0, 20.0, depth_ticks=1, max_spread_c=4.0), (0.47, 0.53))
+        ev_in = lp.evaluate([20.0, 4.5, 20.0], [0.01, b, a], 1, depth_ticks=1, max_spread_c=4.0)
+        self.assertIsNotNone(ev_in)
+        self.assertGreater(ev_in[0], 0.0)
+        self.assertEqual(lp.targets(b, a, 0.01, 2.5, 0.0, 20.0, depth_ticks=1, max_spread_c=4.0), (None, None))
+        self.assertIsNone(lp.evaluate([20.0, 2.5, 20.0], [0.01, b, a], 1, depth_ticks=1, max_spread_c=4.0))
+
+    def test_crosses_1e4_accepts_usdc_jitter_and_rejects_bad_trades(self):
+        # 0.6699999196 NO buy -> YES 0.3300000804 vs bid 0.33 (diff 8.04e-5 <= 1e-4): accepted!
+        self.assertEqual(lp.crosses((1, "B", 0.6699999196), 0.33, None), "bid")
+        # 0.3399999913 YES buy vs ask 0.34 (diff 8.7e-9? 8.7e-9 -> accepted; 8e-5 -> accepted!)
+        self.assertEqual(lp.crosses((0, "B", 0.33992), None, 0.34), "ask")
+        # Genuinely non-crossing / sub-cent trades beyond 1e-4 (0.001, 0.005) still rejected!
+        self.assertIsNone(lp.crosses((0, "B", 0.339), None, 0.34))
+        self.assertIsNone(lp.crosses((0, "B", 0.335), None, 0.34))
+        self.assertIsNone(lp.crosses((1, "B", 0.665), 0.33, None))
+        self.assertIsNone(lp.crosses((0, "B", 0.33), 0.32, 0.34))
+
+    def test_paper_queue3_through_uses_1e4(self):
+        clock = Clock(NOW)
+        tape = []
+        ex = lp.PaperExec(trades_fn=lambda c: [r for r in tape if r[0] <= clock()], queue=3, clock=clock)
+        ex.since = 0
+        # 50 sh resting in front of us at 0.34
+        ex.observe("C1", [(0.34, 50.0)], [(0.36, 50.0)], NOW)
+
+        async def go():
+            await ex.place({"cond": "C1"}, "bid", 0.34, 20.0)
+            # 1) NO BUY at 0.66000001 -> YES 0.33999999, sz=30 < 50 ahead: NOT treated as through! -> 0 fill
+            tape.append((NOW + 10, 1, "B", 0.66000001, 30.0, "j1"))
+            clock.t = NOW + 15
+            f1 = await ex.fills([{"cond": "C1"}])
+            # 2) Real sweep strictly through 0.34 at YES 0.33 (sz=1) -> through=True, ahead=0 -> 20 fill
+            tape.append((NOW + 20, 0, "S", 0.33, 1.0, "j2"))
+            clock.t = NOW + 25
+            f2 = await ex.fills([{"cond": "C1"}])
+            return f1, f2
+
+        f1, f2 = asyncio.run(go())
+        self.assertEqual(f1, [])
+        self.assertEqual([(x["size"], x["ahead"], x["done"]) for x in f2], [(20.0, 0.0, True)])
 
 
 class PaperQueue3Test(unittest.TestCase):
