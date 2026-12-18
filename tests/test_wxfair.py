@@ -25,7 +25,18 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((p["kind"], p["icao"], p["lo"], p["hi"]), ("lowest", "LFPB", -1, -1))
         p = W.parse_market("Will the highest temperature in New York City be between 50-51°F on November 28?", ts("2026-11-25 00:00"))
         self.assertEqual(p["icao"], "KLGA")
-        self.assertIsNone(W.parse_market("Will the lowest temperature in Hong Kong be 20°C on November 28?"))   # not a METAR
+        # Polymarket Dec 19+ US range format ("between X°F and Y°F" / "between X and Y°F") and negative ranges
+        p = W.parse_market("Will the highest temperature in Austin be between 62°F and 63°F on December 19?", ts("2026-12-18 00:00"))
+        self.assertEqual((p["city"], p["icao"], p["unit"], p["lo"], p["hi"]), ("austin", "KAUS", "F", 62, 63))
+        p = W.parse_market("Will the highest temperature in New York City be between 40°F and 41°F on December 19?", ts("2026-12-18 00:00"))
+        self.assertEqual((p["city"], p["icao"], p["unit"], p["lo"], p["hi"]), ("nyc", "KLGA", "F", 40, 41))
+        p = W.parse_market("Will the highest temperature in Dallas be between 54 and 55°F on December 19?", ts("2026-12-18 00:00"))
+        self.assertEqual((p["city"], p["icao"], p["unit"], p["lo"], p["hi"]), ("dallas", "KDAL", "F", 54, 55))
+        p = W.parse_market("Will the lowest temperature in Austin be between -2°F and -1°F on January 5?", ts("2026-12-18 00:00"))
+        self.assertEqual((p["city"], p["icao"], p["unit"], p["lo"], p["hi"]), ("austin", "KAUS", "F", -2, -1))
+        p = W.parse_market("Will the highest temperature in Hong Kong be 20°C on December 20?", ts("2026-12-18 00:00"))
+        self.assertEqual((p["city"], p["icao"], p["unit"], p["lo"], p["hi"]), ("hong-kong", "VHHH", "C", 20, 20))
+        self.assertIsNone(W.parse_market("Will the highest temperature in Atlantis be 20°C on November 28?"))
         self.assertIsNone(W.parse_market("Will Nate Sheppard be the 2026 D1 Rushing Yards Leader?"))
         self.assertIsNone(W.parse_market("Will the highest temperature in Dallas be 15°C on November 26?"))     # wrong unit
 
