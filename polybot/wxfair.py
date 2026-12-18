@@ -27,7 +27,7 @@ import urllib.request
 import zoneinfo
 
 # city of the question -> (ICAO of the resolution station, unit, lat, lon, time zone). From the market descriptions
-# (28 Nov 2026); Hong Kong resolves on the Hong Kong Observatory, not a METAR, and is left out.
+# (28 Nov 2026; updated 18 Dec 2026: Hong Kong VHHH / Asia/Hong_Kong added).
 WX_STATIONS = {
     "amsterdam": ("EHAM", "C", 52.315, 4.79, "Europe/Amsterdam"), "ankara": ("LTAC", "C", 40.128, 32.995, "Europe/Istanbul"),
     "atlanta": ("KATL", "F", 33.6297, -84.4422, "America/New_York"), "austin": ("KAUS", "F", 30.1831, -97.6806, "America/Chicago"),
@@ -36,7 +36,8 @@ WX_STATIONS = {
     "chengdu": ("ZUUU", "C", 30.576, 103.95, "Asia/Shanghai"), "chicago": ("KORD", "F", 41.9602, -87.9316, "America/Chicago"),
     "chongqing": ("ZUCK", "C", 29.718, 106.639, "Asia/Shanghai"), "dallas": ("KDAL", "F", 32.8384, -96.8358, "America/Chicago"),
     "denver": ("KDEN", "F", 39.8466, -104.6562, "America/Denver"), "guangzhou": ("ZGGG", "C", 23.392, 113.307, "Asia/Shanghai"),
-    "helsinki": ("EFHK", "C", 60.327, 24.957, "Europe/Helsinki"), "houston": ("KHOU", "F", 29.6458, -95.2821, "America/Chicago"),
+    "helsinki": ("EFHK", "C", 60.327, 24.957, "Europe/Helsinki"), "hong-kong": ("VHHH", "C", 22.308, 113.918, "Asia/Hong_Kong"),
+    "houston": ("KHOU", "F", 29.6458, -95.2821, "America/Chicago"),
     "istanbul": ("LTFM", "C", 41.262, 28.74, "Europe/Istanbul"), "jeddah": ("OEJN", "C", 21.685, 39.166, "Asia/Riyadh"),
     "karachi": ("OPKC", "C", 24.902, 67.139, "Asia/Karachi"), "kuala-lumpur": ("WMKK", "C", 2.747, 101.714, "Asia/Kuala_Lumpur"),
     "london": ("EGLC", "C", 51.505, 0.055, "Europe/London"), "los-angeles": ("KLAX", "F", 33.9382, -118.3866, "America/Los_Angeles"),
@@ -73,8 +74,11 @@ def load_calib(path=CALIB_PATH):
     return {k: ([tuple(r) for r in v] if k != "station" else v) for k, v in c.items()}
 
 
-_Q = re.compile(r"(highest|lowest) temperature in (.+?) be (?:between )?(-?\d+)(?:\s*-\s*(-?\d+))?\s*°\s*([CF])"
-                r"(\s+or\s+(?:below|lower|higher|above))?\s+on ([A-Z][a-z]+) (\d{1,2})")
+_Q = re.compile(
+    r"(highest|lowest) temperature in (.+?) be (?:between )?(-?\d+)"
+    r"(?:(?:\s*-\s*|\s*(?:°\s*[CF])?\s+and\s+)(-?\d+))?\s*°\s*([CF])"
+    r"(\s+or\s+(?:below|lower|higher|above))?\s+on ([A-Z][a-z]+) (\d{1,2})"
+)
 _MONTHS = {m: i for i, m in enumerate(("January", "February", "March", "April", "May", "June", "July", "August",
                                          "September", "October", "November", "December"), 1)}
 _TGROUP = re.compile(r"\sT([01])(\d{3})([01])(\d{3})\b")
