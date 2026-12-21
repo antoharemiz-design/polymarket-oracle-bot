@@ -38,7 +38,12 @@ class Phase20ConfigTest(unittest.TestCase):
             c = lp.from_env()
         self.assertEqual(c.phase, 20)
         self.assertEqual((c.quote_depth_ticks, c.max_spread_c, c.exit_at_entry_ticks), (1, 4.0, 1))
+        self.assertEqual((c.exit_entry_max_h, c.exit_entry_max_adverse_c), (0.0, 0.0))
         self.assertEqual((c.inv_reduce_h, c.inv_flatten_h, c.exit_window_h), (0.0, 12.0, 12.0))
+        self.assertEqual((c.market_loss_usd, c.markout_kill_usd, c.block_after_taker_loss, c.max_open_pos_markets),
+                         (4.0, 3.0, 1, 3))
+        self.assertEqual((c.adopt_up_delay_s, c.adopt_resync_checks, c.adopt_resync_s, c.adopt_cash_neutral),
+                         (120.0, 3, 180.0, 1))
         self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.mtm_stop_usd),
                          (150.0, 175.0, 25.0, 35.0))
         self.assertEqual((c.pos_limit_mult, c.pos_hard_mult, c.inflight_s, c.reserve_free_cash_guard), (1.0, 2.0, 60.0, 1))
@@ -47,14 +52,17 @@ class Phase20ConfigTest(unittest.TestCase):
         self.assertEqual((c.weather_only, c.wx_window_on, c.wx_window_start_h, c.wx_window_end_h, c.wx_kinds),
                          (1, 1, -72.0, -24.0, "highest"))
         self.assertEqual((c.skip_topics, c.max_trades_day, c.max_price_range, c.flow_charge_c), ("", 0.0, 0.0, 0.0))
-        self.assertEqual((c.min_trades_day, c.min_quotable, c.min_comp_levels, c.min_rate_usd, c.lookback_h, c.rebalance_h),
-                         (0.0, 0.9, 2.0, 10.0, 1.0, 0.5))
+        self.assertEqual((c.min_trades_day, c.min_quotable, c.min_comp_levels, c.min_rate_usd, c.lookback_h,
+                          c.rebalance_h, c.keep_bonus),
+                         (0.0, 0.9, 2.0, 10.0, 1.0, 2.0, 1.5))
 
     def test_phase21_control_arm_d2(self):
         c21 = lp.phase21_config()
         self.assertEqual((c21.phase, c21.quote_depth_ticks, c21.control_phase, c21.max_spread_c,
-                          c21.pos_hard_mult, c21.inflight_s, c21.min_comp_levels, c21.min_quotable),
-                         (21, 2, 0, 4.0, 2.0, 60.0, 2.0, 0.9))
+                          c21.pos_hard_mult, c21.inflight_s, c21.min_comp_levels, c21.min_quotable,
+                          c21.rebalance_h, c21.inv_flatten_h, c21.max_open_pos_markets,
+                          c21.exit_entry_max_h, c21.exit_entry_max_adverse_c, c21.block_after_taker_loss),
+                         (21, 2, 0, 4.0, 2.0, 60.0, 2.0, 0.9, 2.0, 12.0, 3, 0.0, 0.0, 1))
         with _Env(LP_PHASE="21"):
             e21 = lp.from_env()
         self.assertEqual((e21.phase, e21.quote_depth_ticks, e21.control_phase), (21, 2, 0))
@@ -284,13 +292,12 @@ class FlipToMakerExitTest(unittest.TestCase):
         self.assertAlmostEqual(s.orders["bid"][1], 0.47)
         self.assertAlmostEqual(s.orders["ask"][1], 0.51)
 
-        # Fill our bid at 0.47; market then drops to (0.41, 0.43)
+        # Option A: Fill bid at 0.47; market drops -5c to (0.41, 0.43) -> stays static at entry+1 = 0.48 (no panic!)
         t.apply_fill({"order": s.orders["bid"][0], "mkt": "C1", "side": "bid", "price": 0.47,
                       "size": 20.0, "ts": clock.t, "done": True})
         self.cur_book = ([(0.41, 20.0)], [(0.43, 20.0)], 0.01)
         clock.t += 5
         asyncio.run(t.step(clock.t, cfgs))
-        # Flip-to-maker: ONLY post-only SELL YES at entry(0.47)+1 tick = 0.48 (never chases down to 0.43, no bid!)
         self.assertIsNone(s.orders["bid"])
         self.assertIsNotNone(s.orders["ask"])
         self.assertAlmostEqual(s.orders["ask"][1], 0.48)
@@ -302,7 +309,7 @@ class FlipToMakerExitTest(unittest.TestCase):
         asyncio.run(t.step(clock.t, cfgs))
         self.assertAlmostEqual(s.orders["ask"][1], 0.51)
 
-    def test_no_fill_quotes_only_sell_no_at_entry_minus_1_tick_and_times_out_at_12h(self):
+    def test_no_fill_quotes_only_sell_no_at_entry_minus_1_tick_times_out_at_12h_and_blocks_loss(self):
         t, ex, _, clock, m = self._make_test()
         cfgs = {"C1": {"v": 4.5, "min": 20.0, "rate": 20.0}}
         asyncio.run(t.step(clock.t, cfgs))
@@ -316,23 +323,36 @@ class FlipToMakerExitTest(unittest.TestCase):
         self.assertIsNone(s.orders["ask"])
         self.assertAlmostEqual(s.orders["bid"][1], 0.49)
         self.assertTrue(s.orders["bid"][4])
-        # When book widens to (0.49, 0.51), target SELL NO at entry+1 tick = NO 0.50 == YES 0.50 fits post-only
-        self.cur_book = ([(0.49, 20.0)], [(0.51, 20.0)], 0.01)
+        # When book is (0.49, 0.52), target SELL NO at entry+1 tick = NO 0.50 == YES 0.50 fits post-only
+        self.cur_book = ([(0.49, 20.0)], [(0.52, 20.0)], 0.01)
         clock.t += 5
         asyncio.run(t.step(clock.t, cfgs))
         self.assertAlmostEqual(s.orders["bid"][1], 0.50)
 
-        # Rebalance retires C1 -> keeps flip-to-maker exit alive for 12h (not flattened at 1h!)
+        # Rebalance retires C1 -> keeps static entry+1 exit alive at +6h (Option A: 12h timeout!)
         t.apply_rebalance([], {"available_markets": 0, "available_cap": 0, "available_m1": 0}, clock.t)
         clock.t += 6 * 3600
         asyncio.run(t.step(clock.t, cfgs))
         self.assertAlmostEqual(s.pos(), -20.0)
         self.assertAlmostEqual(s.orders["bid"][1], 0.50)
 
-        # Past 12h timeout -> flattened by taker
+        # Past 12h timeout -> flattened by taker (at oa=0.52, 1c adverse vs entry 0.51 -> anti-tilt blocks C1)
         clock.t += 6 * 3600 + 10
         asyncio.run(t.step(clock.t, cfgs))
         self.assertAlmostEqual(s.pos(), 0.0)
+        self.assertEqual(t.blocked.get("C1"), "taker loss")
+
+    def test_optional_two_tier_override_switches_to_touch_when_enabled(self):
+        t, ex, _, clock, m = self._make_test(exit_entry_max_h=6.0, exit_entry_max_adverse_c=5.0)
+        cfgs = {"C1": {"v": 4.5, "min": 20.0, "rate": 20.0}}
+        asyncio.run(t.step(clock.t, cfgs))
+        s = t.st["C1"]
+        t.apply_fill({"order": s.orders["bid"][0], "mkt": "C1", "side": "bid", "price": 0.47,
+                      "size": 20.0, "ts": clock.t, "done": True})
+        self.cur_book = ([(0.41, 20.0)], [(0.43, 20.0)], 0.01)  # mid=0.42 (-5c >= 5c)
+        clock.t += 5
+        asyncio.run(t.step(clock.t, cfgs))
+        self.assertAlmostEqual(s.orders["ask"][1], 0.43)
 
 
 class ReserveFreeCashGuardTest(unittest.TestCase):
@@ -576,6 +596,250 @@ class NewRunPhase20Test(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(data, "paper")))
         self.assertFalse(os.path.exists(os.path.join(data, "paper-control")))
         self.assertNotIn("reused", out)
+
+
+class H20V12LiveFixesTest(unittest.TestCase):
+    def _mk(self, c, mid=0.50, q="Will the highest temperature in London be 9°C on January 17?"):
+        return {"cond": c, "yes": f"Y{c}", "no": f"N{c}", "N": 20.0, "v": 4.5, "min": 20.0,
+                "rate": 10.0, "tick": 0.01, "mid": mid, "quote_cap": 20.0, "event": f"E{c}", "q": q}
+
+    def test_adopt_cash_neutral_eliminates_phantom_pnl_on_dust_reentry(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase21_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "p.jsonl"), clock=clk)
+        t = lp.LPTest(cfg, ex, j, [self._mk("C1", mid=0.30)], log=lambda *a: None, clock=clk)
+        s = t.st["C1"]
+        s.mid = s.mark = 0.30
+        # Re-entering market with 4.8 NO dust (valued at 4.8 * 0.70 = $3.36) MUST yield $0.00 phantom PnL
+        t._adopt(s, 0.0, 4.8, "wallet")
+        self.assertAlmostEqual(s.no, 4.8)
+        self.assertAlmostEqual(s.mtm(), 0.0, places=6)
+        self.assertAlmostEqual(t.pnl(), 0.0, places=6)
+        # Small fee trim (20 -> 19.75) still reflects real -$0.075 loss (not erased by cash_adj)
+        s.yes, s.no, s.cash = 20.0, 0.0, -6.0
+        s.last_fill = clk.t - 120
+        t._adopt(s, 19.75, 0.0, "before a sale")
+        self.assertAlmostEqual(s.yes, 19.75)
+        self.assertAlmostEqual(s.mtm(), -0.25 * 0.30, places=6)
+        # Restore replays reconcile cash_adj accurately
+        j.close()
+        with open(os.path.join(tmp, "p.jsonl")) as f:
+            evs = [json.loads(line) for line in f]
+        rec_evs = [e for e in evs if e["event"] == "reconcile"]
+        self.assertAlmostEqual(rec_evs[0]["cash_adj"], -4.8 * 0.70, places=4)
+        self.assertAlmostEqual(rec_evs[1]["cash_adj"], 0.0, places=6)
+
+    def test_london_40_0_double_count_race_prevented(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+
+        class RaceEx(lp.PaperExec):
+            in_book = True
+
+            def __init__(self):
+                super().__init__(trades_fn=lambda c: [], clock=clk)
+                self.wallet_y = 0.0
+                self.pending_fills = []
+
+            async def collateral(self, fresh=False):
+                return 160.0
+
+            async def balances(self, m, fresh=False):
+                return (self.wallet_y, 0.0)
+
+            async def fills(self, markets):
+                out, self.pending_fills = self.pending_fills, []
+                return out
+
+            async def positions_value(self):
+                return self.wallet_y * 0.60
+
+        ex = RaceEx()
+        cfg = lp.phase21_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0,
+                                vol_risk_usd=0.0, equity_every_s=60.0)
+        j = lp.Journal(os.path.join(tmp, "r.jsonl"), clock=clk)
+        bk = ([(0.59, 50.0)], [(0.61, 50.0)], 0.01)
+        t = lp.LPTest(cfg, ex, j, [self._mk("LON", mid=0.60)],
+                      books_fn=lambda ts: {"YLON": bk}, log=lambda *a: None, clock=clk)
+        cfgs = {"LON": {"v": 4.5, "min": 20.0, "rate": 10.0}}
+        asyncio.run(t.step(clk.t, cfgs))
+        bid_oid, bid_px = t.st["LON"].orders["bid"][0], t.st["LON"].orders["bid"][1]
+
+        # 60s later: BUY 20 settled on chain (wallet=20), but list_account_trades still empty!
+        clk.t += 60.0
+        ex.wallet_y = 20.0
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertAlmostEqual(t.st["LON"].yes, 0.0)       # deferred — NOT adopted prematurely!
+        self.assertAlmostEqual(t.pnl(), 0.0, places=6)
+
+        # 5s later: trade list reports the 20 YES fill -> tracked becomes 20.0 (NOT 40.0!), 0 errors
+        clk.t += 5.0
+        ex.pending_fills = [{"order": bid_oid, "mkt": "LON", "side": "bid", "price": bid_px,
+                             "size": 20.0, "ts": clk.t - 5.0, "done": True}]
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertAlmostEqual(t.st["LON"].yes, 20.0)
+        self.assertEqual(t.errors, 0)
+        self.assertAlmostEqual(t.pnl(), 20.0 * (0.60 - bid_px), places=6)
+        j.close()
+
+    def test_sell_cancel_loop_killed_and_persistent_desync_resynced(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+
+        class DesyncEx(lp.PaperExec):
+            in_book = True
+
+            def __init__(self):
+                super().__init__(trades_fn=lambda c: [], clock=clk)
+                self.cancels_n = 0
+                self.places_n = 0
+
+            async def collateral(self, fresh=False):
+                return 150.0
+
+            async def balances(self, m, fresh=False):
+                return (20.0, 0.0)
+
+            async def fills(self, markets):
+                return []
+
+            async def positions_value(self):
+                return 12.0
+
+            async def place(self, m, side, price, size, sell=False):
+                self.places_n += 1
+                return await super().place(m, side, price, size, sell=sell)
+
+            async def cancel(self, m, oid):
+                self.cancels_n += 1
+                return await super().cancel(m, oid)
+
+        ex = DesyncEx()
+        cfg = lp.phase21_config(lp_dir=tmp, poll_s=0.0, sample_s=600.0, fill_cooldown_s=0.0,
+                                vol_risk_usd=0.0, equity_every_s=60.0)
+        j = lp.Journal(os.path.join(tmp, "l.jsonl"), clock=clk)
+        bk = ([(0.59, 50.0)], [(0.61, 50.0)], 0.01)
+        t = lp.LPTest(cfg, ex, j, [self._mk("LON", mid=0.60)],
+                      books_fn=lambda ts: {"YLON": bk}, log=lambda *a: None, clock=clk)
+        s = t.st["LON"]
+        s.yes, s.cash, s.mid, s.mark = 40.0, -24.0, 0.60, 0.60
+        s.lots = [[clk.t - 120.0, 40.0]]
+        s.entry_lots = [[clk.t - 120.0, 40.0, 0.60]]
+        s.last_fill = clk.t - 120.0
+        cfgs = {"LON": {"v": 4.5, "min": 20.0, "rate": 10.0}}
+
+        for _ in range(45):  # 225s > 180s
+            asyncio.run(t.step(clk.t, cfgs))
+            clk.t += 5.0
+
+        self.assertEqual(ex.cancels_n, 0)                  # ZERO cancel/re-place storm!
+        self.assertEqual(ex.places_n, 1)                   # Placed 20.0 SELL once and rested cleanly
+        self.assertAlmostEqual(s.yes, 20.0)                # Persistent desync cleanly resynced 40 -> 20
+        self.assertAlmostEqual(s.mtm(), 0.0, places=6)     # Cash-neutral resync -> no false market_loss block
+        self.assertNotIn("LON", t.blocked)
+        j.close()
+
+    def test_sell_not_enough_balance_backoff(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+
+        class RejectSellEx(lp.PaperExec):
+            in_book = True
+
+            def __init__(self):
+                super().__init__(trades_fn=lambda c: [], clock=clk)
+                self.place_tries = 0
+                self.last_reject = None
+
+            async def balances(self, m, fresh=False):
+                return (0.0, 20.0)
+
+            async def fills(self, markets):
+                return []
+
+            async def place(self, m, side, price, size, sell=False):
+                self.place_tries += 1
+                self.last_reject = "RequestRejectedError('not enough balance / allowance')"
+                return None
+
+        ex = RejectSellEx()
+        cfg = lp.phase21_config(lp_dir=tmp, poll_s=0.0, sample_s=600.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        j = lp.Journal(os.path.join(tmp, "b.jsonl"), clock=clk)
+        bk = ([(0.49, 50.0)], [(0.51, 50.0)], 0.01)
+        t = lp.LPTest(cfg, ex, j, [self._mk("C1")], books_fn=lambda ts: {"YC1": bk}, log=lambda *a: None, clock=clk)
+        t.apply_fill({"order": "O1", "mkt": "C1", "side": "ask", "price": 0.53, "size": 20.0, "ts": clk.t, "done": True})
+        cfgs = {"C1": {"v": 4.5, "min": 20.0, "rate": 10.0}}
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertEqual(ex.place_tries, 1)
+        # 5s and 10s later: still in 15s backoff -> 0 extra retries!
+        clk.t += 5.0
+        asyncio.run(t.step(clk.t, cfgs))
+        clk.t += 5.0
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertEqual(ex.place_tries, 1)
+        # 16s after reject: backoff expired -> retries once
+        clk.t += 6.0
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertEqual(ex.place_tries, 2)
+        j.close()
+
+    def test_anti_tilt_blocks_reentry_after_taker_loss(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase21_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "a.jsonl"), clock=clk)
+        m = self._mk("TLV", mid=0.50, q="Will the highest temperature in Tel Aviv be 23°C on January 17?")
+        cur_bk = {"bk": ([(0.49, 50.0)], [(0.51, 50.0)], 0.01)}
+        t = lp.LPTest(cfg, ex, j, [m], books_fn=lambda ts: {"YTLV": cur_bk["bk"]}, log=lambda *a: None, clock=clk)
+        cfgs = {"TLV": {"v": 4.5, "min": 20.0, "rate": 10.0}}
+        asyncio.run(t.step(clk.t, cfgs))
+        t.apply_fill({"order": "O1", "mkt": "TLV", "side": "bid", "price": 0.47, "size": 20.0, "ts": clk.t, "done": True})
+        # Drift down -4c and hit 12h taker flatten -> market closed at a loss -> blocked!
+        cur_bk["bk"] = ([(0.42, 50.0)], [(0.44, 50.0)], 0.01)
+        clk.t += 12 * 3600 + 10
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertAlmostEqual(t.st["TLV"].pos(), 0.0)
+        self.assertEqual(t.blocked.get("TLV"), "taker loss")
+        # Subsequent rebalance tries to add TLV back -> MUST be ignored!
+        t.apply_rebalance([m], {"available_markets": 1, "available_cap": 20, "available_m1": 5}, clk.t)
+        self.assertNotIn("TLV", t.target)
+        j.close()
+
+    def test_max_open_pos_markets_caps_concurrent_positions(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase21_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0,
+                                capital_usd=500.0, quote_budget_usd=200.0, max_open_pos_markets=3)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "m.jsonl"), clock=clk)
+        mkts = [self._mk(f"C{i}") for i in range(1, 6)]
+        bks = {f"YC{i}": ([(0.49, 50.0)], [(0.51, 50.0)], 0.01) for i in range(1, 6)}
+        t = lp.LPTest(cfg, ex, j, mkts, books_fn=lambda ts: bks, log=lambda *a: None, clock=clk)
+        cfgs = {f"C{i}": {"v": 4.5, "min": 20.0, "rate": 10.0} for i in range(1, 6)}
+
+        # Open positions on 3 markets (1 active + 2 exiting)
+        for c in ("C1", "C2", "C3"):
+            t.apply_fill({"order": f"O{c}", "mkt": c, "side": "bid", "price": 0.47, "size": 20.0, "ts": clk.t, "done": True})
+        t.st["C2"].exit_since = clk.t
+        t.st["C3"].exit_since = clk.t
+        asyncio.run(t.step(clk.t, cfgs))
+        # Flat markets C4 & C5 MUST pause quoting while 3 markets hold positions; C1..C3 keep exit SELL quotes
+        self.assertEqual((t.st["C4"].orders["bid"], t.st["C4"].orders["ask"]), (None, None))
+        self.assertEqual((t.st["C5"].orders["bid"], t.st["C5"].orders["ask"]), (None, None))
+        self.assertIsNotNone(t.st["C1"].orders["ask"])
+        self.assertIsNotNone(t.st["C2"].orders["ask"])
+
+        # Once C3 exits (only 2 open < 3), C4 and C5 immediately resume quoting!
+        t.apply_fill({"order": "X3", "mkt": "C3", "side": "ask", "price": 0.48, "size": 20.0,
+                      "ts": clk.t + 5, "done": True, "sell": True})
+        clk.t += 10
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertIsNotNone(t.st["C4"].orders["bid"])
+        self.assertIsNotNone(t.st["C5"].orders["bid"])
+        j.close()
 
 
 if __name__ == "__main__":
