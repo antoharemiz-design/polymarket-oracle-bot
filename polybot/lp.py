@@ -204,6 +204,15 @@ class LPConfig:
     reserve_free_cash_guard: int = 0   # 1: allocate free cash per flat market instead of freezing all markets at exposure >= reserve
     http_rotate_reqs: int = 5000       # LiveExec: rotate HTTP/2 client before hitting Cloudflare's 10,000 stream limit
     http_rotate_s: float = 5400.0      # LiveExec: also rotate HTTP/2 client after this many seconds
+    # H20 v1.2 (20 Dec): live race/PnL fixes, 2-tier smart exit, anti-tilt, concurrent open-position cap
+    exit_entry_max_h: float = 0.0      # > 0: max hours to hold static entry+1 before switching to touch maker
+    exit_entry_max_adverse_c: float = 0.0  # > 0: max adverse mid move (c) before switching to touch maker
+    block_after_taker_loss: int = 0    # 1: block market for rest of run after any losing taker close
+    max_open_pos_markets: int = 0      # > 0: pause new quotes on flat markets while >= N markets hold >= dust
+    adopt_up_delay_s: float = 0.0      # > 0: defer upward wallet adoption while orders were recently active
+    adopt_resync_checks: int = 0       # > 0: resync persistent wallet < tracked after this many agreeing checks
+    adopt_resync_s: float = 180.0      # minimum span (s) across consecutive checks before persistent resync
+    adopt_cash_neutral: int = 1        # 1: adjust cash on upward adopt / large resync so MTM never fabricates PnL
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -294,15 +303,22 @@ PHASE17 = {"max_share": 0.35, "max_price_range": 0.25, "max_trades_day": 25.0, "
 # "flickering" markets whose spreads widen past 2*v and pull quotes (avg $110 of $136-$145 in phase 17);
 # keep phase 17 pool bounds ($150 quotes, max_share 35%, 48 h paper test) with min_quotable=0.90 and min_comp_levels=2.0.
 PHASE18 = {"min_quotable": 0.90, "min_comp_levels": 2.0}
-# H20 (15 Dec, research/PREREG_H20.md; v1.1 hotfix 17 Dec): deep quoting + immediate flip-to-maker on Phase 8
-# weather markets. Branch A (phase 20, default): D = 1 tick behind touch, 1-4 c spread filter (4c buffer),
-# min_comp_levels=2.0 and min_quotable=0.9 to drop flickering 0-comp markets, pos_hard_mult=2.0 / inflight_s=60s
-# to prevent 3-min single-side bans on 1-tick shifts, immediate post-only SELL at entry + 1 tick (12 h timeout),
-# free-cash reserve guard, price-time priority paper queue=3, 48 h paper alongside Branch B (phase 21: H20-D2).
+# H20 (15 Dec, research/PREREG_H20.md; v1.1 hotfix 17 Dec; v1.2 Option A live fixes 21 Dec): deep quoting +
+# static flip-to-maker (12 h entry + 1 tick) on Phase 8 weather markets. Branch A (phase 20, default): D = 1 tick
+# behind touch, 1-4 c spread filter, min_comp_levels=2.0, min_quotable=0.9, rebalance every 2 h (keep_bonus=1.5),
+# max 3 concurrent open-position markets, anti-tilt block after losing taker close (keeping proven $4 market_loss /
+# $3 markout_kill / 12 h static entry+1 verified on 17-20 Dec tapes), cash-neutral & race-safe _adopt, SELL cancel
+# loop fix + 15 s balance backoff, free-cash reserve guard, price-time priority paper queue=3, 48 h paired paper
+# alongside Branch B (phase 21: H20-D2).
 PHASE20 = {
     "quote_depth_ticks": 1, "max_spread_c": 4.0, "exit_at_entry_ticks": 1,
+    "exit_entry_max_h": 0.0, "exit_entry_max_adverse_c": 0.0,
     "min_comp_levels": 2.0, "min_quotable": 0.9,
+    "rebalance_h": 2.0, "keep_bonus": 1.5,
     "inv_reduce_h": 0.0, "inv_flatten_h": 12.0, "exit_window_h": 12.0,
+    "market_loss_usd": 4.0, "markout_kill_usd": 3.0, "block_after_taker_loss": 1,
+    "max_open_pos_markets": 3,
+    "adopt_up_delay_s": 120.0, "adopt_resync_checks": 3, "adopt_resync_s": 180.0,
     "quote_budget_usd": 150.0, "capital_usd": 175.0, "stop_loss_usd": 25.0, "mtm_stop_usd": 35.0,
     "pos_limit_mult": 1.0, "pos_hard_mult": 2.0, "inflight_s": 60.0,
     "reserve_free_cash_guard": 1, "paper_queue": 3, "test_days": 2.0,
@@ -2420,6 +2436,11 @@ class MarketState:
         self.last_fill = -1e18                          # phase 8: when the last fill was booked (the wallet may lag it)
         self.fair = None                                # H11: (ts, fair value, fair - mid) at the last step
         self.book = None                                # (bids, asks) of the other orders at the last step
+        self.wallet_cap = None                          # H20 v1.2: (ts, yes, no) of latest fresh wallet balance read
+        self.last_order_activity = -1e18                # H20 v1.2: ts of latest order place/cancel on this market
+        self.wallet_over_since = None                   # H20 v1.2: first ts wallet > tracked was seen while deferred
+        self.short_streak = None                        # H20 v1.2: [count, first_ts, last_ts, yes, no] for resync
+        self.sell_retry_at = {"bid": 0.0, "ask": 0.0}   # H20 v1.2: backoff ts after SELL not-enough-balance reject
         try:
             self.end_ts = _ts(m["end"]) if m.get("end") else None
         except Exception:
@@ -2709,6 +2730,13 @@ class LPTest:
                 s.lot_update(e.get("fill_ts", e.get("ts", 0.0)), -e["size"] if e["side"] == "bid" else e["size"])
             elif ev == "merge":
                 s.yes -= e["pairs"]; s.no -= e["pairs"]; s.cash += e["pairs"]
+            elif ev == "reconcile" and "cash_adj" in e:
+                ch = e.get("chain") or [s.yes, s.no]
+                s.yes, s.no = float(ch[0]), float(ch[1])
+                s.cash += float(e["cash_adj"])
+                if abs(s.pos()) < self.cfg.dust_shares and self.cfg.inv_fifo:
+                    s.lots = []
+                    s.entry_lots = []
         if n or self.last_rebalance is not None:
             self.j.write("restored", fills=n, positions={c: [x.yes, x.no, round(x.cash, 6)] for c, x in self.st.items()})
         return n
@@ -2721,10 +2749,11 @@ class LPTest:
         for cond, s in self.st.items():
             try:
                 yes, no = await self._balances(s.m)
+                s.wallet_cap = (self.clock(), yes, no)
             except Exception as e:
                 self.log(f"balance read failed for {cond[:10]}: {e!r}")
                 continue
-            self._adopt(s, yes, no)
+            self._adopt(s, yes, no, "reconcile")
 
     async def _balances(self, m):
         """Live wallet shares of market m, the exchange's cache refreshed first (phase 8, 2 Dec)."""
@@ -2735,26 +2764,79 @@ class LPTest:
 
     ADOPT_AFTER_FILL_S = 60.0
 
+    def _apply_adopt(self, s, yes, no, why, now, resync=False):
+        old_y, old_n = s.yes, s.no
+        dy, dn = yes - old_y, no - old_n
+        px = s.mark if s.mark is not None else (s.mid if s.mid is not None else float(s.m.get("mid") or 0.5))
+        cash_adj = 0.0
+        if self.cfg.adopt_cash_neutral:
+            # Debit/credit cash on upward adoption (dust re-entry / unseen fill) and large (>1 share) resyncs so
+            # MTM never fabricates phantom PnL; keep small fee trims (0 < -d <= 1.0) reflected as real loss.
+            adj_y = dy if (dy > 0 or dy < -1.0) else 0.0
+            adj_n = dn if (dn > 0 or dn < -1.0) else 0.0
+            cash_adj = -(adj_y * px + adj_n * (1.0 - px))
+            s.cash += cash_adj
+        extra = {"cash_adj": round(cash_adj, 6)}
+        if resync:
+            extra["resync"] = True
+        self.j.write("reconcile", mkt=s.m["cond"], tracked=[old_y, old_n], chain=[yes, no], why=why, **extra)
+        s.yes, s.no = yes, no
+        if abs(s.pos()) < self.cfg.dust_shares and self.cfg.inv_fifo:
+            s.lots = []
+            s.entry_lots = []
+        elif self.cfg.inv_fifo:
+            dq = (yes - no) - (old_y - old_n)
+            if abs(dq) > 0.01:
+                s.lot_update(now, dq, price=px if dq * (yes - no) > 0 else None)
+
     def _adopt(self, s, yes, no, why="wallet"):
-        """Phase 8: the tracked YES / NO become the wallet's (2 Dec live: the fills counted 18 and 20 tokens, the
-        wallet held 17.52 and 19.75, and the sale of the tracked amount was refused). Not within a minute of a
-        fill: the trade list can be ahead of the wallet's settlement. The wallet below the tracked position by
-        more than 1 contract and 10% is an error (a broken read must not wipe a position) and the tracked position
-        stays; more in the wallet (a fill never seen, tokens held before the run) is adopted."""
-        if self.clock() - s.last_fill < self.ADOPT_AFTER_FILL_S:
+        """Phase 8 / H20 v1.2: align tracked YES / NO with wallet without fabricating PnL or double-counting fills.
+        Not within ADOPT_AFTER_FILL_S of a fill. When wallet < tracked by more than max(1, 10%), logs an error and
+        keeps tracked (protects against a single broken 0 read), breaking persistent deadlocks only after
+        adopt_resync_checks agreeing checks over >= adopt_resync_s (2x stricter for all-zero reads). When wallet >
+        tracked with recent order activity and adopt_up_delay_s > 0, defers adoption so list_account_trades reports
+        the fill first (prevents the 40/0 double-count race)."""
+        now = self.clock()
+        if now - s.last_fill < self.ADOPT_AFTER_FILL_S:
             return
         far = lambda w, t: t - w > max(1.0, 0.1 * abs(t))   # the wallet well below the tracked position
         if far(yes, s.yes) or far(no, s.no):            # a broken read must not wipe a position (2 Dec live: the
             self._error(f"wallet and tracked position differ ({why}): tracked {s.yes:.2f} / "   # v2 tokens read 0):
                         f"{s.no:.2f}, wallet {yes:.2f} / {no:.2f}; not adopted",              # an error, the
                         key=("adopt", s.m["cond"]), mkt=s.m["cond"])                         # tracked one kept
+            s.wallet_over_since = None
+            if self.cfg.adopt_resync_checks > 0:
+                zero_read = yes < 1e-6 and no < 1e-6
+                need_n = self.cfg.adopt_resync_checks * (2 if zero_read else 1)
+                need_s = self.cfg.adopt_resync_s * (2 if zero_read else 1)
+                st = s.short_streak
+                if st is None or abs(yes - st[3]) > 0.1 or abs(no - st[4]) > 0.1:
+                    s.short_streak = [1, now, now, yes, no]
+                elif now - st[2] >= 30.0:
+                    st[0] += 1
+                    st[2] = now
+                if s.short_streak[0] >= need_n and now - s.short_streak[1] >= need_s:
+                    self.log(f"wallet/tracked persistent desync resynced ({why}): "
+                             f"{s.yes:.2f}/{s.no:.2f} -> {yes:.2f}/{no:.2f} after {s.short_streak[0]} checks")
+                    self._apply_adopt(s, yes, no, why, now, resync=True)
+                    s.short_streak = None
             return
-        if abs(yes - s.yes) > 0.01 or abs(no - s.no) > 0.01:
-            self.j.write("reconcile", mkt=s.m["cond"], tracked=[s.yes, s.no], chain=[yes, no], why=why)
-            s.yes, s.no = yes, no
-            if abs(s.pos()) < self.cfg.dust_shares and self.cfg.inv_fifo:
-                s.lots = []
-                s.entry_lots = []
+        s.short_streak = None
+        if abs(yes - s.yes) <= 0.01 and abs(no - s.no) <= 0.01:
+            s.wallet_over_since = None
+            return
+        up = yes > s.yes + 0.01 or no > s.no + 0.01
+        if up and self.cfg.adopt_up_delay_s > 0:
+            recent_act = any(s.orders.values()) or bool(s.inflight) or (
+                why != "reconcile" and now - s.last_order_activity < self.cfg.adopt_up_delay_s)
+            if recent_act:
+                if s.wallet_over_since is None:
+                    s.wallet_over_since = now
+                    return
+                if now - s.wallet_over_since < self.cfg.adopt_up_delay_s:
+                    return
+        s.wallet_over_since = None
+        self._apply_adopt(s, yes, no, why, now, resync=False)
 
     def apply_fill(self, f):
         s = self.st[f["mkt"]]
@@ -2767,6 +2849,8 @@ class LPTest:
         if f["order"] in s.inflight:                    # phase 8: a cancelled order filled after all
             s.inflight[f["order"]][1] -= f["size"]
         s.last_fill = self.clock()
+        s.wallet_over_since = None
+        s.short_streak = None
         grows = (f["side"] == "bid") == (s.pos() > 0)
         if self.cfg.fill_cooldown_s > 0 and grows:      # an informed sweep: do not stand in its way again at once
             s.cool[f["side"]] = f["ts"] + self.cfg.fill_cooldown_s
@@ -2916,6 +3000,15 @@ class LPTest:
         entry = s.avg_entry_yes()
         if entry is None:
             return self._exit_quotes(s, ob, oa, now)
+        # H20 v1.2 Tier 2 fallback: after exit_entry_max_h OR adverse mid move >= exit_entry_max_adverse_c,
+        # drop static entry+1 anchor and join touch (still 0% maker fee) before the next forecast run hits.
+        if (now is not None and self.cfg.exit_entry_max_h > 0
+                and s.pos_since is not None and now - s.pos_since >= self.cfg.exit_entry_max_h * 3600):
+            return self._exit_quotes(s, ob, oa, now)
+        if self.cfg.exit_entry_max_adverse_c > 0 and s.mid is not None:
+            adverse = (entry - s.mid) if pos > 0 else (s.mid - entry)
+            if adverse * 100.0 >= self.cfg.exit_entry_max_adverse_c - 1e-9:
+                return self._exit_quotes(s, ob, oa, now)
         tick = s.m.get("tick") or 0.01
         d = self.cfg.exit_at_entry_ticks * tick
         q = round(abs(pos), 2)
@@ -2984,10 +3077,12 @@ class LPTest:
                 for o in (s.orders.values() if res == "market" else [cur]):
                     s.note_cancelled(o, now)
                 s.orders = {"bid": None, "ask": None} if res == "market" else dict(s.orders, **{side_: None})
+                s.last_order_activity = now
                 self.j.write("cancel", mkt=s.m["cond"], side=side_, price=cur[1], scope=res)
         kw = {"sell": True} if self.cfg.sell_to_reduce else {}
         if limit is not None:
             kw["limit"] = round(limit, 6)
+        entry_before = s.avg_entry_yes()
         r = await self.ex.take(s.m, side, want, ob, oa, **kw)
         if r is not None and r.get("size", 0.0) <= 1e-9:
             return self._close_wait(s, now, reason, side, want, "not filled", r.get("unfilled") or "nothing filled")
@@ -3008,6 +3103,17 @@ class LPTest:
                      held_h=round((now - s.pos_since) / 3600, 3) if s.pos_since else None, limit=limit)
         if abs(s.pos()) < self.cfg.dust_shares:
             s.pos_since = None
+        if self.cfg.block_after_taker_loss and s.m["cond"] not in self.blocked:
+            adverse_c = (((entry_before - r["price"]) if side == "ask" else (r["price"] - entry_before)) * 100.0
+                         if entry_before is not None else 0.0)
+            if s.mtm_mark() < -0.50 or (entry_before is not None and adverse_c >= 1.0):
+                cond = s.m["cond"]
+                self.blocked[cond] = "taker loss"
+                self.target.discard(cond)
+                self.j.write("block", mkt=cond, reason="taker loss", pnl=round(s.mtm(), 4),
+                             markout_usd=round(s.mk_usd, 4), ev=s.m.get("event"))
+                self.log(f"market blocked (taker loss): {s.m.get('q', cond)[:60]}; its PnL {s.mtm():.2f}, "
+                         f"600 s markouts {s.mk_usd:.2f}")
 
     def _close_wait(self, s, now, reason, side, want, kind, detail):
         """A taker close that cannot fill now: retried in flatten_retry_s; journaled when its kind changes or every
@@ -3067,6 +3173,10 @@ class LPTest:
     def _wallet_short(s, yes, no):
         far = lambda w, t: t - w > max(1.0, 0.1 * abs(t))
         return far(yes, s.yes) or far(no, s.no)
+
+    @staticmethod
+    def _wallet_diff(s, yes, no):
+        return abs(yes - s.yes) > 0.01 or abs(no - s.no) > 0.01
 
     async def _poll_fills(self, now):
         for f in await self.ex.fills([s.m for s in self.st.values()]):
@@ -3135,6 +3245,12 @@ class LPTest:
             reserve = self.cfg.capital_usd - self.cfg.quote_budget_usd
             over = sum(s.exposure() + (s.locked() if self.cfg.reserve_counts_pairs else 0.0)
                        for s in self.st.values()) >= reserve
+        if self.cfg.max_open_pos_markets > 0:
+            open_pos_mkts = sum(1 for x in self.st.values() if abs(x.pos()) >= self.cfg.dust_shares)
+            if open_pos_mkts >= self.cfg.max_open_pos_markets:
+                for c, x in self.st.items():
+                    if abs(x.pos()) < self.cfg.dust_shares:
+                        over_mkts.add(c)
         sample = now - self.last_sample >= self.cfg.sample_s
         for cond, s in list(self.st.items()):
             b = bk.get(s.m["yes"])
@@ -3187,7 +3303,7 @@ class LPTest:
             cap = self.cfg.pos_limit_mult * s.m["N"]
             if s.mid is not None and self.cfg.pos_limit_usd < 1e8:
                 cap = min(cap, self.cfg.pos_limit_usd / max(s.mid, 1 - s.mid))
-            over_c = (cond in over_mkts) if self.cfg.reserve_free_cash_guard else over
+            over_c = (cond in over_mkts) if self.cfg.reserve_free_cash_guard else (over or cond in over_mkts)
             if over_c:
                 cap = min(cap, abs(s.pos()))           # capital guard: no side may grow the position
             exiting = aged = False
@@ -3278,7 +3394,16 @@ class LPTest:
             for side in ("bid", "ask"):
                 cur = s.orders[side]
                 was_sell = len(cur) > 4 and cur[4] if cur else False
-                resize = (cur[3] < size[side] - 1e-9 if was_sell else abs(cur[3] - size[side]) > 1e-9) if cur else False
+                if cur and was_sell:
+                    cmp_size = size[side]
+                    if s.wallet_cap is not None and now - s.wallet_cap[0] <= 600.0 and s.last_fill <= s.wallet_cap[0]:
+                        cap_h = s.wallet_cap[1] if side == "ask" else s.wallet_cap[2]
+                        cmp_size = min(cmp_size, math.floor(cap_h * 100 + 1e-9) / 100)
+                    same_px = want[side] is not None and abs(cur[1] - want[side]) <= 1e-9
+                    resize = (cur[3] < cmp_size - 1e-9) and (
+                        not same_px or s.last_fill > cur[2] or now - cur[2] >= 30.0)
+                else:
+                    resize = abs(cur[3] - size[side]) > 1e-9 if cur else False
                 if cur and (want[side] is None or abs(cur[1] - want[side]) > 1e-9 or resize or was_sell != sell[side]):
                     res = await self.ex.cancel(s.m, cur[0])
                     if res == "market":
@@ -3291,10 +3416,13 @@ class LPTest:
                         else:
                             s.note_cancelled(cur, now)
                         s.orders[side] = None
+                    s.last_order_activity = now
                     self.j.write("cancel", mkt=cond, side=side, price=cur[1], scope=res)
                     self._a(cond)["cancels"] += 1
             for side in ("bid", "ask"):
                 if s.orders[side] is None and want[side] is not None and size[side] > 0:
+                    if sell[side] and now < s.sell_retry_at[side]:
+                        continue
                     if self.cfg.pos_hard_mult > 0:         # phase 8: even if every order cancelled in the last
                         ib, ia = s.inflight_sizes(now, self.cfg.inflight_s)   # inflight_s (this step's included)
                         worst = (s.pos() + ib if side == "bid" else -s.pos() + ia) + size[side]   # and this one
@@ -3303,9 +3431,11 @@ class LPTest:
                     if sell[side] and getattr(self.ex, "in_book", False) and hasattr(self.ex, "balances"):
                         try:                               # phase 8 (2 Dec live): sell what the wallet holds
                             yes, no = await self._balances(s.m)
-                            if self._wallet_short(s, yes, no):
+                            s.wallet_cap = (self.clock(), yes, no)
+                            if self._wallet_diff(s, yes, no):
                                 await self._poll_fills(now)
                                 yes, no = await self._balances(s.m)
+                                s.wallet_cap = (self.clock(), yes, no)
                         except Exception as e:
                             self.log(f"balance read failed before a sale: {e!r:.150}")
                             continue
@@ -3316,11 +3446,15 @@ class LPTest:
                             continue
                     oid = await self.ex.place(s.m, side, want[side], size[side], **({"sell": True} if sell[side] else {}))
                     if not oid and getattr(self.ex, "last_reject", None):   # phase 8: a refused order is an error
-                        self._error(f"place rejected ({side} {size[side]:.2f} at {want[side]}): {self.ex.last_reject}",
+                        rej = self.ex.last_reject
+                        if sell[side] and "not enough balance" in str(rej).lower():
+                            s.sell_retry_at[side] = now + 15.0
+                        self._error(f"place rejected ({side} {size[side]:.2f} at {want[side]}): {rej}",
                                     key=("place", cond, side), mkt=cond)
                         self.ex.last_reject = None
                     if oid:
                         s.orders[side] = (oid, want[side], now, size[side], sell[side])
+                        s.last_order_activity = now
                         self.j.write("place", mkt=cond, side=side, price=want[side], size=size[side])
                         self._a(cond)["places"] += 1
             if self.liquidating and abs(s.pos()) >= self.cfg.dust_shares and now >= s.flatten_retry_at:
@@ -3438,9 +3572,11 @@ class LPTest:
                         continue
                     if self.cfg.equity_stop and hasattr(self.ex, "balances"):
                         y, n = await self._balances(x.m)
-                        if self._wallet_short(x, y, n):
+                        x.wallet_cap = (self.clock(), y, n)
+                        if self._wallet_diff(x, y, n):
                             await self._poll_fills(now)
                             y, n = await self._balances(x.m)
+                            x.wallet_cap = (self.clock(), y, n)
                         self._adopt(x, y, n)                       # phase 8: the tracked position follows the wallet
                     else:
                         y, n = x.yes, x.no
