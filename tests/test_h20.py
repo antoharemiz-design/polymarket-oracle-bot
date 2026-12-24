@@ -842,5 +842,270 @@ class H20V12LiveFixesTest(unittest.TestCase):
         j.close()
 
 
+class ExitMarkoutSplitTest(unittest.TestCase):
+    def _mk(self, c="C1"):
+        return {"cond": c, "yes": f"Y{c}", "no": f"N{c}", "N": 20.0, "v": 4.5, "min": 20.0,
+                "rate": 10.0, "tick": 0.01, "mid": 0.50, "quote_cap": 20.0, "event": f"E{c}", "q": "NYC 60F"}
+
+    def test_due_markouts_tags_entry_and_exit_separately(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase20_config(lp_dir=tmp, poll_s=0.0, sample_s=0.0, fill_cooldown_s=0.0, vol_risk_usd=0.0)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "m.jsonl"), clock=clk)
+        t = lp.LPTest(cfg, ex, j, [self._mk("C1")], log=lambda *a: None, clock=clk)
+        s = t.st["C1"]
+        # Entry fill: BUY YES at 0.48
+        t.apply_fill({"order": "E1", "mkt": "C1", "side": "bid", "price": 0.48, "size": 20.0,
+                      "ts": clk.t, "done": True})
+        # Profitable maker exit 100s later: SELL YES at 0.49 (+1c profit!)
+        t.apply_fill({"order": "X1", "mkt": "C1", "side": "ask", "price": 0.49, "size": 20.0,
+                      "ts": clk.t + 100.0, "done": True, "sell": True})
+        # Mid climbs to 0.525 -> entry markout = +4.5c, exit markout = -3.5c (opportunity cost, NOT adverse selection!)
+        s.mids = [(clk.t + 60, 0.50), (clk.t + 160, 0.51), (clk.t + 600, 0.525), (clk.t + 700, 0.525)]
+        clk.t += 705.0
+        t.due_markouts(clk.t)
+        j.close()
+        evs = lp.load_events(tmp, "m")
+        mk600 = [e for e in evs if e["event"] == "markout" and e["horizon"] == 600]
+        self.assertEqual(len(mk600), 2)
+        self.assertEqual([e["sell"] for e in mk600], [False, True])
+        en_c, en_n = lp.markout_c(evs, 600, sell=False)
+        ex_c, ex_n = lp.markout_c(evs, 600, sell=True)
+        all_c, all_n = lp.markout_c(evs, 600)
+        self.assertEqual((en_n, ex_n, all_n), (1, 1, 2))
+        self.assertAlmostEqual(en_c, 4.5, places=4)
+        self.assertAlmostEqual(ex_c, -3.5, places=4)
+        self.assertAlmostEqual(all_c, 0.5, places=4)
+
+        # Legacy journal fallback (markout events without explicit "sell" key)
+        legacy = [{k: v for k, v in e.items() if not (e["event"] == "markout" and k == "sell")} for e in evs]
+        self.assertAlmostEqual(lp.markout_c(legacy, 600, sell=False)[0], 4.5, places=4)
+        self.assertAlmostEqual(lp.markout_c(legacy, 600, sell=True)[0], -3.5, places=4)
+
+    def test_h20_report_gate_requires_both_entry_and_all_markout(self):
+        def make_ev(en_mk_c, ex_mk_c):
+            ev = [{"event": "start", "ts": NOW, "quote_cap": 150.0},
+                  {"event": "rebalance", "ts": NOW, "target": ["C1"], "summary": {"m1_pred": 12.0},
+                   "markets": {"C1": {"q": "NYC 60F", "k": 1, "m1_usd_day": 10.0, "quote_cap": 150.0, "N": 20.0}}}]
+            for i in range(96):
+                t0 = NOW + i * 1800
+                ev.append({"event": "window", "ts": t0 + 1800, "start": t0, "end": t0 + 1800, "m1_usd_day": 10.0,
+                           "cap_target": 150.0, "markets": {"C1": {"m1_usd_day": 10.0, "fills": 0, "contracts": 0,
+                                                                   "markout60": [], "rebate": 0.0, "samples": 30}}})
+            ev.append({"event": "pnl", "ts": NOW, "pnl": 0.0, "positions": {"C1": [0, 0]}})
+            ev.append({"event": "pnl", "ts": NOW + 48 * 3600, "pnl": 0.0, "positions": {"C1": [0, 0]}})
+            for i in range(12):
+                ts = NOW + (i + 1) * 3600
+                ev.append({"event": "fill", "ts": ts, "mkt": "C1", "side": "bid", "price": 0.48, "size": 20.0, "order": f"E{i}"})
+                ev.append({"event": "markout", "ts": ts + 600, "mkt": "C1", "horizon": 600, "side": "bid",
+                           "price": 0.48, "size": 20.0, "mid": 0.48 + en_mk_c / 100.0, "markout": en_mk_c / 100.0, "sell": False})
+                ev.append({"event": "fill", "ts": ts + 100, "mkt": "C1", "side": "ask", "price": 0.49, "size": 20.0,
+                           "order": f"X{i}", "sell": True})
+                ev.append({"event": "markout", "ts": ts + 700, "mkt": "C1", "horizon": 600, "side": "ask",
+                           "price": 0.49, "size": 20.0, "mid": 0.49 - ex_mk_c / 100.0, "markout": ex_mk_c / 100.0, "sell": True})
+            return ev
+
+        # Case 1: entry PASS (+0.5c), exit drags all to -1.75c -> MUST FAIL (all < -1.5c)
+        r1 = lp.h20_report(make_ev(0.5, -4.0), hours=48.0)
+        self.assertTrue(r1["verdict"].startswith("FAIL:"), r1)
+        self.assertAlmostEqual(r1["entry_mk600_c"], 0.5)
+        self.assertAlmostEqual(r1["exit_mk600_c"], -4.0)
+
+        # Case 2: entry FAIL (-2.0c), exit lifts all to -0.5c -> MUST FAIL (entry < -1.5c)
+        r2 = lp.h20_report(make_ev(-2.0, 1.0), hours=48.0)
+        self.assertTrue(r2["verdict"].startswith("FAIL:"), r2)
+        self.assertAlmostEqual(r2["entry_mk600_c"], -2.0)
+        self.assertAlmostEqual(r2["mk600_c"], -0.5)
+
+        # Case 3: both PASS (entry +0.5c, exit -1.0c -> all -0.25c) -> PASS
+        r3 = lp.h20_report(make_ev(0.5, -1.0), hours=48.0)
+        self.assertEqual(r3["verdict"], "PASS", r3)
+
+        # Verify status.md renders entry / exit / all
+        tmp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(tmp, "paper"))
+        with open(os.path.join(tmp, "paper", "paper.jsonl"), "w") as f:
+            for e in make_ev(0.5, -1.0):
+                f.write(json.dumps(e) + "\n")
+        with _Env(LP_PHASE=None, POLYBOT_MODE="paper"):
+            txt = service.render_status(tmp, now=NOW + 48 * 3600)
+        self.assertIn("вход +0.50 ц (n=12), выход -1.00 ц (n=12), все -0.25 ц (n=24)", txt)
+
+
+class H20V2Phase22Test(unittest.TestCase):
+    def _mk(self, c, mid=0.50, m1=1.20, cap=19.0, q="Will the highest temperature in NYC be between 60°F and 61°F on January 17?"):
+        return {"cond": c, "yes": f"Y{c}", "no": f"N{c}", "N": 20.0, "v": 4.5, "min": 20.0,
+                "rate": 10.0, "tick": 0.01, "mid": mid, "quote_cap": cap, "m1_usd_day": m1,
+                "event": f"E{c}", "q": q}
+
+    def test_phase22_defaults_and_adaptive_depth(self):
+        c = lp.from_env(phase=22)
+        self.assertEqual((c.adaptive_depth, c.max_spread_c, c.rebalance_h, c.inv_flatten_h), (1, 3.0, 1.0, 12.0))
+        self.assertEqual((c.min_pred_m1_per100, c.evict_pred_m1_per100, c.open_pos_min_frac), (3.0, 1.0, 0.5))
+        self.assertEqual((c.max_open_pos_markets, c.max_exiting_open, c.instant_retire_flat), (3, 2, 1))
+        self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.test_days, c.control_phase),
+                         (100.0, 120.0, 15.0, 1.0, 0))
+        # Adaptive D: 1c -> D=2, 2c -> D=1, 3c -> D=1, 4c -> skip
+        self.assertEqual(lp.targets([(0.49, 50)], [(0.50, 50)], 0.01, 4.5, 0.0, 20.0, 1, 3.0, 1), (0.47, 0.52))
+        self.assertEqual(lp.targets([(0.49, 50)], [(0.51, 50)], 0.01, 4.5, 0.0, 20.0, 1, 3.0, 1), (0.48, 0.52))
+        self.assertEqual(lp.targets([(0.48, 50)], [(0.51, 50)], 0.01, 4.5, 0.0, 20.0, 1, 3.0, 1), (0.47, 0.52))
+        self.assertEqual(lp.targets([(0.48, 50)], [(0.52, 50)], 0.01, 4.5, 0.0, 20.0, 1, 3.0, 1), (None, None))
+
+    def test_dust_below_half_n_ignored_in_max_open_slots(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase22_config(lp_dir=tmp, poll_s=0.0, sample_s=60.0, fill_cooldown_s=0.0,
+                                vol_risk_usd=0.0, capital_usd=500.0, quote_budget_usd=200.0,
+                                wx_window_on=0, wx_local_stop_h=-1.0)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "d.jsonl"), clock=clk)
+        mkts = [self._mk(f"C{i}") for i in range(1, 5)]
+        bks = {f"YC{i}": ([(0.49, 50.0)], [(0.51, 50.0)], 0.01) for i in range(1, 5)}
+        t = lp.LPTest(cfg, ex, j, mkts, books_fn=lambda ts: bks, log=lambda *a: None, clock=clk)
+        cfgs = {f"C{i}": {"v": 4.5, "min": 20.0, "rate": 10.0} for i in range(1, 5)}
+        # 2 full positions (20 sh) + 1 dust position (5 sh < 0.5N=10): MUST NOT freeze flat C4!
+        t.apply_fill({"order": "O1", "mkt": "C1", "side": "bid", "price": 0.48, "size": 20.0, "ts": clk.t, "done": True})
+        t.apply_fill({"order": "O2", "mkt": "C2", "side": "ask", "price": 0.52, "size": 20.0, "ts": clk.t, "done": True})
+        t.apply_fill({"order": "O3", "mkt": "C3", "side": "ask", "price": 0.52, "size": 5.0, "ts": clk.t, "done": True})
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertIsNotNone(t.st["C4"].orders["bid"])   # Flat C4 still quoting!
+        self.assertIsNotNone(t.st["C3"].orders["bid"])   # Dust C3 still gets exit SELL!
+        # Once C3 grows to 10 sh (>= 0.5N) -> now 3 full positions -> flat C4 pauses!
+        t.apply_fill({"order": "O3b", "mkt": "C3", "side": "ask", "price": 0.52, "size": 5.0, "ts": clk.t + 1, "done": True})
+        clk.t += 5.0
+        asyncio.run(t.step(clk.t, cfgs))
+        self.assertEqual((t.st["C4"].orders["bid"], t.st["C4"].orders["ask"]), (None, None))
+        j.close()
+
+    def test_max_exiting_open_cap_and_weakest_first_prioritization(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase22_config(lp_dir=tmp, poll_s=0.0, sample_s=60.0, quote_budget_usd=100.0)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "e.jsonl"), clock=clk)
+        # 3 open markets: A (weak $0.10/d < $1/$100), B ($0.80/d), C ($1.50/d) + 1 flat F ($0.70/d)
+        mA, mB, mC, mF = (self._mk("A", m1=0.10), self._mk("B", m1=0.80),
+                          self._mk("C", m1=1.50), self._mk("F", m1=0.70))
+        t = lp.LPTest(cfg, ex, j, [mA, mB, mC, mF], log=lambda *a: None, clock=clk)
+        for c in ("A", "B", "C"):
+            t.apply_fill({"order": f"O{c}", "mkt": c, "side": "bid", "price": 0.48, "size": 20.0, "ts": clk.t, "done": True})
+        # Rebalance proposes 5 brand-new markets N1..N5 (dropping A, B, C, F)
+        new_t = [self._mk(f"N{i}", m1=2.0 + 0.1 * i) for i in range(1, 6)]
+        t.apply_rebalance(new_t, {"available_markets": 5, "available_cap": 95, "available_m1": 11}, clk.t + 3600)
+        ex_open = [c for c, s in t.st.items() if s.exit_since is not None and t._counts_as_open(s)]
+        self.assertEqual(len(ex_open), 2)
+        self.assertEqual(set(ex_open), {"A", "B"})       # Weakest A (<$1/$100) and B exit; strong C retained!
+        self.assertIn("C", t.target)
+        self.assertIsNotNone(t.st["F"].exit_since)       # Flat F exits immediately without taking an open slot
+        self.assertLessEqual(sum(t.st[c].m["quote_cap"] for c in t.target), 100.0 + 1e-6)
+        j.close()
+
+    def test_admission_control_runs_before_keep_bonus(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase22_config(lp_dir=tmp, lookback_h=0.5, snapshot_gap_s=1800.0, min_comp_levels=2.0,
+                                weather_only=0, wx_window_on=0, wx_local_stop_h=-1.0, wx_kinds="", min_rate_usd=0.0)
+        # C_WEAK: $0.40/d on $19 ($2.1/$100 < $3 floor; even with keep_bonus 1.5x -> $3.16, MUST still be rejected!)
+        # C_GOOD: $0.90/d on $19 ($4.7/$100 >= $3 floor -> accepted!)
+        store = lp.SnapStore(cfg, clock=clk, log=lambda *a: None)
+        store.meta = {
+            "C_WEAK": {"question": "Weak", "token": "YW", "no": "NW", "event": "EW", "active": True,
+                       "created": "2025-01-01T00:00:00Z", "end": "2027-06-01T00:00:00Z", "fee_type": "none"},
+            "C_GOOD": {"question": "Good", "token": "YG", "no": "NG", "event": "EG", "active": True,
+                       "created": "2025-01-01T00:00:00Z", "end": "2027-06-01T00:00:00Z", "fee_type": "none"},
+        }
+        store.entries = [{
+            "ts": NOW, "elig": ["C_WEAK", "C_GOOD"],
+            "rows": {"C_WEAK": [[0.40], [19.0], 4], "C_GOOD": [[0.90], [19.0], 4]},
+            "q": {"C_WEAK": [10.0, 4.5, 20.0, 0.01, 0.50], "C_GOOD": [20.0, 4.5, 20.0, 0.01, 0.50]},
+        }]
+        chosen, summary = store.rank(NOW, keep=["C_WEAK"])
+        self.assertEqual([m["cond"] for m in chosen], ["C_GOOD"])
+        self.assertEqual(summary["admission_rejected"], 1)
+
+    def test_close_window_sample_weighted_m1_no_double_count(self):
+        tmp = tempfile.mkdtemp()
+        clk = Clock(NOW)
+        cfg = lp.phase22_config(lp_dir=tmp, poll_s=0.0, sample_s=60.0)
+        ex = lp.PaperExec(trades_fn=lambda c: [], clock=clk)
+        j = lp.Journal(os.path.join(tmp, "w.jsonl"), clock=clk)
+        mA, mB = self._mk("A", m1=2.0), self._mk("B", m1=2.0)
+        t = lp.LPTest(cfg, ex, j, [mA], log=lambda *a: None, clock=clk)
+        t.win = int(NOW // cfg.window_s)
+        # 6 ticks on A ($2.0/d) + 24 ticks on B ($2.0/d) in one 30-tick window -> true M1 MUST be $2.00/d (not $4.00!)
+        t._a("A")["m1"] = [2.0] * 6
+        t._a("B")["m1"] = [2.0] * 24
+        t.win_ticks = 30
+        t.win_cap = [19.0] * 30
+        t.win_cap_target = [19.0] * 30
+        t._close_window(NOW + 1800)
+        j.close()
+        wins = [e for e in lp.load_events(tmp, "w") if e["event"] == "window"]
+        self.assertEqual(len(wins), 1)
+        self.assertAlmostEqual(wins[0]["m1_usd_day"], 2.0, places=6)
+        self.assertAlmostEqual(wins[0]["util_pct"], 1.0, places=4)
+
+    def test_h20_v2_report_separates_strategy_vs_capital_vs_dual_and_flock(self):
+        def make_v2(util=0.78, en_mk_c=0.3, ex_open=1, max_held=5.0, bad_adm=False, n_en=10, n_ex=10, n_win=48):
+            ev = [{"event": "start", "ts": NOW, "quote_cap": 95.0},
+                  {"event": "rebalance", "ts": NOW, "target": ["C1"], "summary": {"m1_pred": 6.0},
+                   "markets": {"C1": {"q": "Will the highest temperature in NYC be 60°F?", "k": 1,
+                                      "m1_usd_day": 0.40 if bad_adm else 1.20, "quote_cap": 19.0, "N": 20.0}}}]
+            for i in range(n_win):
+                t0 = NOW + i * 1800
+                ev.append({"event": "window", "ts": t0 + 1800, "start": t0, "end": t0 + 1800, "m1_usd_day": 4.0,
+                           "cap_target": 95.0 * util, "target_cap": 95.0, "exiting_open": ex_open,
+                           "markets": {"C1": {"m1_usd_day": 4.0, "fills": 0, "contracts": 0,
+                                              "markout60": [], "rebate": 0.0, "samples": 30}}})
+            ev.append({"event": "pnl", "ts": NOW, "pnl": 0.0, "positions": {"C1": [0, 0]}})
+            ev.append({"event": "pnl", "ts": NOW + n_win * 1800, "pnl": 1.0, "positions": {"C1": [0, 0]}})
+            for i in range(n_en):
+                ts = NOW + (i + 1) * 3600
+                ev.append({"event": "fill", "ts": ts, "mkt": "C1", "side": "bid", "price": 0.48, "size": 20.0, "order": f"E{i}"})
+                ev.append({"event": "markout", "ts": ts + 600, "mkt": "C1", "horizon": 600, "side": "bid",
+                           "price": 0.48, "size": 20.0, "mid": 0.48 + en_mk_c / 100.0, "markout": en_mk_c / 100.0, "sell": False})
+                if i < n_ex:
+                    ev.append({"event": "fill", "ts": ts + 600, "mkt": "C1", "side": "ask", "price": 0.49, "size": 20.0,
+                               "order": f"X{i}", "sell": True})
+                    ev.append({"event": "markout", "ts": ts + 1200, "mkt": "C1", "horizon": 600, "side": "ask",
+                               "price": 0.49, "size": 20.0, "mid": 0.495, "markout": -0.005, "sell": True})
+            if max_held > 0:
+                ev.append({"event": "flatten", "ts": NOW + 20 * 3600, "mkt": "C1", "side": "ask", "price": 0.47,
+                           "size": 20.0, "sell": True, "held_h": max_held, "cost": -0.2})
+            return ev
+
+        # PASS requires entry n>=10, all n>=15, US n>=5, util>=70% over >=12h
+        self.assertEqual(lp.h20_v2_report(make_v2(), hours=24.0)["verdict"], "PASS")
+        # Low sample size (e.g. entry n=6 < 10) -> explicit EXTEND_48H (not PASS, not FAIL)
+        r_low_n = lp.h20_v2_report(make_v2(n_en=6, n_ex=6), hours=24.0)
+        self.assertTrue(r_low_n["verdict"].startswith("EXTEND_48H:"), r_low_n)
+        # Short window (< 12h, e.g. 2 windows = 1h) MUST NOT pass utilization gate
+        r_short = lp.h20_v2_report(make_v2(n_win=2), hours=1.0)
+        self.assertFalse(next(iter(r_short["checks"].values())))
+        # Clean failure classification
+        self.assertEqual(lp.h20_v2_report(make_v2(util=0.60), hours=24.0)["fail_class"], "capital")
+        self.assertEqual(lp.h20_v2_report(make_v2(en_mk_c=-1.0), hours=24.0)["fail_class"], "strategy")
+        self.assertEqual(lp.h20_v2_report(make_v2(util=0.60, en_mk_c=-1.0), hours=24.0)["fail_class"], "dual")
+        self.assertEqual(lp.h20_v2_report(make_v2(bad_adm=True), hours=24.0)["bad_admission_entries"], 10)
+        self.assertTrue(lp.h20_v2_report(make_v2(util=0.69), hours=24.0)["verdict"].startswith("EXTEND_48H"))
+
+        # flock PID lock prevents concurrent duplicate Service.run() on the same run_dir
+        tmp = tempfile.mkdtemp()
+        s1 = service.Service(data=tmp, mode="paper", geoblock_fn=lambda: {"blocked": False})
+        s2 = service.Service(data=tmp, mode="paper", geoblock_fn=lambda: {"blocked": False})
+        lock1 = s1._acquire_lock()
+        self.assertIsNotNone(lock1)
+        try:
+            self.assertIsNone(s2._acquire_lock())
+        finally:
+            import fcntl
+            fcntl.flock(lock1.fileno(), fcntl.LOCK_UN)
+            lock1.close()
+        lock2 = s2._acquire_lock()
+        self.assertIsNotNone(lock2)
+        lock2.close()
+
+
 if __name__ == "__main__":
     unittest.main()
