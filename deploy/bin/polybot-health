@@ -77,7 +77,33 @@ def main():
     if active and age is not None and age < 300:
         if st.get("count"):
             log("healthy again")
-        st.update(ts=now, count=0, alert=False, alerted=False, message="")
+        mode = status.get("mode") or cfg("POLYBOT_MODE", "paper")
+        loop_st = read(os.path.join(DATA, mode, "status.json"), {}) or {}
+        warns = []
+        if status.get("phase") == "running":
+            low_u_h = float(loop_st.get("low_util_h") or 0.0)
+            if low_u_h >= 1.0 and float(loop_st.get("target_cap") or 0.0) > 0:
+                u_pct = float(loop_st.get("util_pct") or 0.0) * 100.0
+                warns.append(f"utilization {u_pct:.0f}% < 70% for {low_u_h:.1f} h")
+            ex_open = int(loop_st.get("exiting_open") or 0)
+            if ex_open > 2:
+                warns.append(f"exiting open positions {ex_open} > 2")
+            max_h = float(loop_st.get("max_held_h") or 0.0)
+            if max_h > 12.1:
+                warns.append(f"stuck position held {max_h:.1f} h > 12.1 h")
+        if status.get("phase") == "stopped":
+            warns.append(f"bot stopped ({status.get('detail') or 'stop trigger'})")
+        if warns:
+            msg = "; ".join(warns)
+            last_warn_ts = float(st.get("warn_ts") or 0.0)
+            if msg != st.get("warn_msg") or now - last_warn_ts >= 7200:
+                telegram("polybot WARN: " + msg)
+                st["warn_ts"] = now
+                st["warn_msg"] = msg
+                log("operational warning: " + msg)
+            st.update(ts=now, count=0, alert=True, alerted=False, message=msg)
+        else:
+            st.update(ts=now, count=0, alert=False, alerted=False, message="", warn_msg="")
         write(STATE, st)
         return
     reason = "service is not running" if not active else (

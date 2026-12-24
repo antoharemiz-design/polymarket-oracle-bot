@@ -213,6 +213,15 @@ class LPConfig:
     adopt_resync_checks: int = 0       # > 0: resync persistent wallet < tracked after this many agreeing checks
     adopt_resync_s: float = 180.0      # minimum span (s) across consecutive checks before persistent resync
     adopt_cash_neutral: int = 1        # 1: adjust cash on upward adopt / large resync so MTM never fabricates PnL
+    # H20 v2 (24 Dec, research/PREREG_H20_V2.md): Adaptive D + 7-point slot/capital management checklist
+    adaptive_depth: int = 0            # 1: spread <= 1c -> D=2, 2-3c -> D=1, > max_spread_c skip
+    min_pred_m1_per100: float = 0.0    # > 0: admission control floor ($ per $100 quote cap a day; H20 v2: 3.0)
+    evict_pred_m1_per100: float = 0.0  # > 0: weak-slot priority eviction ceiling ($ per $100/day; H20 v2: 1.0)
+    open_pos_min_frac: float = 0.0     # > 0: positions < this * N (dust) do not consume max_open / max_exiting slots
+    max_exiting_open: int = 0          # > 0: cap concurrent exiting markets holding an open position (H20 v2: 2)
+    instant_retire_flat: int = 0       # 1: flat exits never hold an exiting slot and retire immediately once flat
+    util_alert_min: float = 0.70       # utilization AvgQ/target floor for health alert
+    util_alert_h: float = 1.0          # continuous hours below util_alert_min before health alert
 
 
 # phase 2 settings (research/PREREG_PHASE2.md, user's decisions of 20 November); LP_* variables still override them
@@ -326,6 +335,21 @@ PHASE20 = {
 }
 # H20 Branch B (paper control arm): identical to PHASE20 except D = 2 ticks behind touch (ranked by M1(D=2)).
 PHASE21 = {"quote_depth_ticks": 2, "control_phase": 0}
+# H20 v2 (24 Dec, research/PREREG_H20_V2.md): Adaptive D (sp<=1c -> D=2, 2-3c -> D=1, >=4c skip) + 7-point slot
+# and capital management checklist on $100 quote budget (representative for $100 Live Canary). Eviction stays 12 h
+# (counterfactual simulation on 48 h Adaptive D and 68 h VPS D=2 proved 4-6 h destroys mean-reverting maker profits).
+PHASE22 = {
+    "adaptive_depth": 1, "quote_depth_ticks": 1, "max_spread_c": 3.0,
+    "rebalance_h": 1.0, "keep_bonus": 1.5,
+    "inv_flatten_h": 12.0, "exit_window_h": 12.0,
+    "min_pred_m1_per100": 3.0, "evict_pred_m1_per100": 1.0,
+    "open_pos_min_frac": 0.5, "max_open_pos_markets": 3,
+    "max_exiting_open": 2, "instant_retire_flat": 1,
+    "util_alert_min": 0.70, "util_alert_h": 1.0,
+    "quote_budget_usd": 100.0, "capital_usd": 120.0,
+    "stop_loss_usd": 15.0, "mtm_stop_usd": 20.0,
+    "test_days": 1.0, "control_phase": 0,
+}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -385,6 +409,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase == 21:
         for k, v in PHASE21.items():
+            setattr(c, k, v)
+    if c.phase >= 22:
+        for k, v in PHASE22.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -517,6 +544,16 @@ def phase21_config(**kw) -> LPConfig:
     """LPConfig with the H20-D2 control arm settings (phase 20 + PHASE21), for tests and research tools."""
     c = phase20_config(phase=21)
     for k, v in PHASE21.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase22_config(**kw) -> LPConfig:
+    """LPConfig with the H20 v2 settings (phase 20 + PHASE22 Adaptive D & 7-point slot checklist)."""
+    c = phase20_config(phase=22)
+    for k, v in PHASE22.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -726,20 +763,23 @@ def _wx_market(q):
     return wxfair.parse_market(q) is not None
 
 
-def targets(bids, asks, tick, v_c, pos, cap, depth_ticks=0, max_spread_c=0.0):
+def targets(bids, asks, tick, v_c, pos, cap, depth_ticks=0, max_spread_c=0.0, adaptive_depth=0):
     """YES prices of our bid and ask (None = no order): join the best prices of the other orders (or sit
-    depth_ticks behind the touch when depth_ticks > 0), optionally reject books wider than max_spread_c cents,
+    depth_ticks behind the touch when depth_ticks > 0; when adaptive_depth=1, sit 2 ticks behind on 1 c spreads
+    and 1 tick behind on 2-3 c spreads), optionally reject books wider than max_spread_c cents,
     stay strictly inside the reward zone around the book mid, and withdraw the side that pushes |YES - NO| beyond cap."""
     if not bids or not asks:
         return None, None
     b, a = bids[0][0], asks[0][0]
     if a - b < tick - 1e-9:
         return None, None
-    if max_spread_c > 0 and (a - b) * 100 > max_spread_c + 1e-9:
+    sp_c = (a - b) * 100.0
+    if max_spread_c > 0 and sp_c > max_spread_c + 1e-9:
         return None, None
+    eff_depth = (2 if sp_c <= 1.0 + 1e-9 else 1) if adaptive_depth else depth_ticks
     mid = (b + a) / 2
-    my_b = round(b - depth_ticks * tick, 6)
-    my_a = round(a + depth_ticks * tick, 6)
+    my_b = round(b - eff_depth * tick, 6)
+    my_a = round(a + eff_depth * tick, 6)
     if my_b < tick - 1e-9 or my_a > 1 - tick + 1e-9:
         return None, None
     if (mid - my_b) * 100 >= v_c or (my_a - mid) * 100 >= v_c:
@@ -1020,15 +1060,16 @@ def select(cfg: LPConfig, now=None, log=print, sleep=time.sleep, clock=time.time
 # phase 2: rolling selection (research/PREREG_PHASE2.md). The same functions run in the bot and in the
 # simulator research/tools/lp_levers.py, so the prediction and the paper test are comparable.
 
-def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85, size_floor=0.0, depth_ticks=0, max_spread_c=0.0):
+def evaluate(rw, book, k, mid_lo=0.15, mid_hi=0.85, size_floor=0.0, depth_ticks=0, max_spread_c=0.0,
+             adaptive_depth=0):
     """(M1 $/day, competitor levels, quote capital $) of quoting max(k x rewards_min_size, size_floor) at
-    depth_ticks behind the touch of one book snapshot, or None where we cannot quote (no reward, outside the zone,
-    spread > max_spread_c, or mid outside [mid_lo, mid_hi]). rw = [rate, v, min]; book = [tick, bids, asks]."""
+    depth_ticks behind the touch (or adaptive_depth) of one book snapshot, or None where we cannot quote (no reward,
+    outside the zone, spread > max_spread_c, or mid outside [mid_lo, mid_hi]). rw = [rate, v, min]; book = [tick, bids, asks]."""
     rate, v, mn = rw
     if v <= 0 or mn <= 0 or rate <= 0:
         return None
     tick, bids, asks = book
-    b, a = targets(bids, asks, tick, v, 0.0, 1.0, depth_ticks, max_spread_c)
+    b, a = targets(bids, asks, tick, v, 0.0, 1.0, depth_ticks, max_spread_c, adaptive_depth)
     if b is None or a is None:
         return None
     mid = (bids[0][0] + asks[0][0]) / 2
@@ -1056,7 +1097,8 @@ def eligible(meta_c, now, exclude=(), topic=True, category="", min_age_days=0.0,
     return True
 
 
-def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_floor=0.0, depth_ticks=0, max_spread_c=0.0):
+def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_floor=0.0, depth_ticks=0,
+              max_spread_c=0.0, adaptive_depth=0):
     """One snapshot -> {cond: [m1 at k = 1..kmax, capital at k = 1..kmax, competitor levels]} for the markets of
     `conds` we can quote there; the others are absent (M1 0, 0 competitor levels)."""
     out = {}
@@ -1064,7 +1106,8 @@ def snap_rows(rw, books_by_cond, conds, kmax, mid_lo=0.15, mid_hi=0.85, size_flo
         r, bk = rw.get(c), books_by_cond.get(c)
         if not r or not bk:
             continue
-        ev = [evaluate(r, bk, k, mid_lo, mid_hi, size_floor, depth_ticks, max_spread_c) for k in range(1, kmax + 1)]
+        ev = [evaluate(r, bk, k, mid_lo, mid_hi, size_floor, depth_ticks, max_spread_c, adaptive_depth)
+              for k in range(1, kmax + 1)]
         if ev[0] is None:
             continue
         out[c] = [[round(e[0], 6) for e in ev], [round(e[2], 4) for e in ev], ev[0][1]]
@@ -1453,7 +1496,7 @@ class SnapStore:
             books_c[c] = [tick, _trim(bids, mid, rw[c]["v"], "bid"), _trim(asks, mid, rw[c]["v"], "ask")]
         rwl = {c: [rw[c]["rate"], rw[c]["v"], rw[c]["min"]] for c in rw}
         rows = snap_rows(rwl, books_c, ok, cfg.kmax, cfg.mid_lo, cfg.mid_hi, cfg.size_floor,
-                         cfg.quote_depth_ticks, cfg.max_spread_c)
+                         cfg.quote_depth_ticks, cfg.max_spread_c, cfg.adaptive_depth)
         touch = {}
         for c in rows:
             tick, bids, asks = books_c[c]
@@ -1617,13 +1660,40 @@ class SnapStore:
                         continue
                     out.append(dict(x, m1_k=[v - charge for v in x["m1_k"]], flow_charge=charge))
                 return out
+        adm_rejected = [0]
+        if cfg.min_pred_m1_per100 > 0 or cfg.evict_pred_m1_per100 > 0:
+            # H20 v2 Checklist #5 & #7: apply admission floor BEFORE keep_bonus so weak markets never sneak in;
+            # slots below evict_pred_m1_per100 are also dropped unconditionally and prioritized first for eviction.
+            inner_adm = adjust
+
+            def adjust(rows):
+                rows = inner_adm(rows) if inner_adm else rows
+                out_a = []
+                for x in rows:
+                    cap1 = float(x["cap_k"][0]) if x["cap_k"] else 0.0
+                    p100 = (float(x["m1_k"][0]) * 100.0 / cap1) if cap1 > 0 else 0.0
+                    floor = cfg.min_pred_m1_per100 if cfg.min_pred_m1_per100 > 0 else cfg.evict_pred_m1_per100
+                    if p100 + 1e-9 < floor:
+                        adm_rejected[0] += 1
+                        continue
+                    out_a.append(x)
+                return out_a
         bonus = {c for c in keep} if cfg.keep_bonus != 1.0 else set()
         if bonus:                                       # phase 7: the markets already quoted rank keep_bonus higher
             inner = adjust
 
             def adjust(rows):
                 rows = inner(rows) if inner else rows
-                return [dict(x, m1_k=[v * cfg.keep_bonus for v in x["m1_k"]]) if x["cond"] in bonus else x for x in rows]
+                out_b = []
+                for x in rows:
+                    cap1 = float(x["cap_k"][0]) if x["cap_k"] else 0.0
+                    p100 = (float(x["m1_k"][0]) * 100.0 / cap1) if cap1 > 0 else 0.0
+                    # Checklist #7: markets below evict_pred_m1_per100 receive NO keep_bonus
+                    if x["cond"] in bonus and (cfg.evict_pred_m1_per100 <= 0 or p100 >= cfg.evict_pred_m1_per100 - 1e-9):
+                        out_b.append(dict(x, m1_k=[v * cfg.keep_bonus for v in x["m1_k"]], _bonused=True))
+                    else:
+                        out_b.append(x)
+                return out_b
         rows, chosen = rank(snaps, events, cfg.kmax, cfg.min_comp_levels, cfg.quote_budget_usd, cfg.markets_max,
                             cfg.max_share, cands=cands, adjust=adjust, per_event=cfg.event_markets_max,
                             min_quotable=cfg.min_quotable)
@@ -1631,10 +1701,10 @@ class SnapStore:
             if x.get("flow_charge"):
                 x["m1_usd_day"] += x["flow_charge"]
         for x in rows + chosen:                         # the predicted M1 without the bonus (adjust() made new
-            if x["cond"] in bonus:                      # dicts; allocate() copies them: no dict is seen twice)
+            if x.get("_bonused"):                       # dicts; allocate() copies them: no dict is seen twice)
                 x["m1_k"] = [v / cfg.keep_bonus for v in x["m1_k"]]
         for x in chosen:
-            if x["cond"] in bonus:
+            if x.get("_bonused"):
                 x["m1_usd_day"] /= cfg.keep_bonus
         out = []
         for x in chosen:
@@ -1654,6 +1724,10 @@ class SnapStore:
                    # what the filters left before the budget: the capacity of the strategy
                    "available_markets": len(rows), "available_cap": round(sum(x["cap_k"][0] for x in rows), 2),
                    "available_m1": round(sum(x["m1_k"][0] for x in rows), 2)}
+        if cfg.min_pred_m1_per100 > 0:
+            summary["admission_rejected"] = adm_rejected[0]
+        if cfg.min_pred_m1_per100 > 0:
+            summary["admission_rejected"] = adm_rejected[0]
         if cfg.related_filter:
             summary["groups_merged"] = groups_merged
         if cfg.flow_charge_c > 0:
@@ -2587,13 +2661,16 @@ class LPTest:
         self.store = store                              # phase 2: snapshots and rebalances run inside run()
         self.st = {m["cond"]: MarketState(m) for m in markets}
         self.target = set(self.st)                      # the current portfolio; other markets in st are exiting
-        self.pending = []                               # (due ts, horizon, cond, side, price, size)
+        self.pending = []                               # (due ts, horizon, cond, side, price, size, sell)
         self.stopped = None
         self.last_sample = 0.0
         self.day = None
         self.win = None                                 # current 30-minute window index
         self.acc = self._new_acc()
-        self.win_cap = []                               # quote capital of the target portfolio at each sample
+        self.win_ticks = 0                              # sample ticks elapsed in current 30-min window (true M1 weight)
+        self.win_cap = []                               # active quoting capital of the target portfolio at each sample
+        self.win_cap_target = []                        # intended target portfolio capital at each sample (for Util%)
+        self.low_util_since = None                      # Checklist #1: timestamp when Util% dropped below util_alert_min
         self.errors = 0
         self.errors_repeated = 0                        # the same error again within ERROR_REPEAT_S (not in errors)
         self.err_last = {}                              # error key -> when it was last counted
@@ -2639,14 +2716,26 @@ class LPTest:
             a = self.acc[c] = self._fresh()
         return a
 
+    def _counts_as_open(self, s):
+        """Checklist #2: dust (< open_pos_min_frac * N when configured, else < dust_shares) does not consume a
+        max_open_pos_markets or max_exiting_open slot."""
+        thr = (max(self.cfg.dust_shares, self.cfg.open_pos_min_frac * float(s.m.get("N") or 0.0))
+               if self.cfg.open_pos_min_frac > 0 else self.cfg.dust_shares)
+        return abs(s.pos()) >= thr - 1e-9
+
     def _close_window(self, now):
         w = self.win
         per = {}
         mean = lambda xs: sum(xs) / len(xs) if xs else None
+        # Sample-weighted window M1 (fixes 1.44x double-count inflation when rebalance swaps markets mid-window:
+        # a market present for k of N window ticks contributes sum(m1)/N instead of mean(m1) at 100% weight).
+        ticks = max(1, self.win_ticks, max((len(a["m1"]) for a in self.acc.values()), default=1))
         for c, a in self.acc.items():
-            per[c] = {"m1_usd_day": mean(a["m1"]), "frac": mean(a["frac"]), "comp_levels": mean(a["comp_levels"]),
-                      "comp_size": mean(a["comp_size"]), "samples": len(a["m1"]), "places": a["places"],
-                      "cancels": a["cancels"], "fills": a["fills"], "contracts": a["contracts"], "markout60": a["markout60"],
+            m1_w = (sum(a["m1"]) / ticks) if a["m1"] else None
+            per[c] = {"m1_usd_day": m1_w, "m1_active_rate": mean(a["m1"]), "frac": mean(a["frac"]),
+                      "comp_levels": mean(a["comp_levels"]), "comp_size": mean(a["comp_size"]),
+                      "samples": len(a["m1"]), "places": a["places"], "cancels": a["cancels"],
+                      "fills": a["fills"], "contracts": a["contracts"], "markout60": a["markout60"],
                       "rebate": a["rebate"]}
             s = self.st.get(c)
             if s is not None and self.cfg.phase >= 2:
@@ -2654,12 +2743,20 @@ class LPTest:
         tot = sum(v["m1_usd_day"] or 0.0 for v in per.values())
         extra = {}
         if self.cfg.phase >= 2:
-            extra = {"cap_target": mean(self.win_cap), "target": len(self.target),
-                     "exiting": sum(1 for s in self.st.values() if s.exit_since is not None)}
+            cap_act = mean(self.win_cap)
+            cap_tgt = mean(self.win_cap_target)
+            util = round(cap_act / cap_tgt, 4) if (cap_act is not None and cap_tgt and cap_tgt > 0) else None
+            extra = {"cap_target": cap_act, "target_cap": cap_tgt, "util_pct": util,
+                     "target": len(self.target),
+                     "exiting": sum(1 for s in self.st.values() if s.exit_since is not None),
+                     "exiting_open": sum(1 for s in self.st.values()
+                                         if s.exit_since is not None and self._counts_as_open(s))}
         self.j.write("window", ts=now, start=w * self.cfg.window_s, end=(w + 1) * self.cfg.window_s,
                      m1_usd_day=tot, markets=per, pnl=self.pnl(), errors=self.errors, **extra)
         self.acc = self._new_acc()
+        self.win_ticks = 0
         self.win_cap = []
+        self.win_cap_target = []
 
     def pnl(self):
         return self.closed_pnl + sum(s.mtm() for s in self.st.values())
@@ -2857,8 +2954,9 @@ class LPTest:
         o = s.orders[f["side"]]
         if f.get("done") and o and o[0] == f["order"]:
             s.orders[f["side"]] = None
+        is_sell = bool(f.get("sell"))
         for h in (60, 600, 1800):                       # 1800 s: H13 criterion 3 (research/PREREG_H13.md)
-            self.pending.append((f["ts"] + h, h, f["mkt"], f["side"], f["price"], f["size"]))
+            self.pending.append((f["ts"] + h, h, f["mkt"], f["side"], f["price"], f["size"], is_sell))
         # maker rebate: a share of the taker fee rate x p x (1 - p) per contract (estimate; feeSchedule of the market)
         p = f["price"] if f["side"] == "bid" else 1 - f["price"]
         rebate = f["size"] * float(s.m.get("fee_rate") or 0.0) * p * (1 - p) * float(s.m.get("rebate_rate") or 0.0)
@@ -2882,9 +2980,11 @@ class LPTest:
         if f["order"] in s.inflight:
             s.inflight[f["order"]][1] += f["size"]
         drop = {60, 600, 1800}
+        is_sell = bool(f.get("sell"))
         keep = []
         for p in reversed(self.pending):                # the newest markouts of that fill
-            if p[1] in drop and p[2:] == (f["mkt"], f["side"], f["price"], f["size"]):
+            p_sell = bool(p[6]) if len(p) > 6 else False
+            if p[1] in drop and p[2:6] == (f["mkt"], f["side"], f["price"], f["size"]) and p_sell == is_sell:
                 drop.discard(p[1])
                 continue
             keep.append(p)
@@ -2894,17 +2994,20 @@ class LPTest:
 
     def due_markouts(self, now):
         keep = []
-        for due, h, cond, side, price, size in self.pending:
+        for item in self.pending:
+            due, h, cond, side, price, size = item[:6]
+            sell = bool(item[6]) if len(item) > 6 else False
             s = self.st.get(cond)
             if s is None:
                 continue
             t_l, later = next(((t, m) for t, m in s.mids if t >= due), (None, None))
             if later is None:
                 if now - due <= 600:
-                    keep.append((due, h, cond, side, price, size))
+                    keep.append((due, h, cond, side, price, size, sell))
                 continue                                # otherwise no book sample after the horizon: dropped
             mk = (later - price) if side == "bid" else (price - later)
-            self.j.write("markout", mkt=cond, horizon=h, side=side, price=price, size=size, mid=later, markout=mk)
+            self.j.write("markout", mkt=cond, horizon=h, side=side, price=price, size=size, mid=later,
+                         markout=mk, sell=sell)
             if h == 60:
                 self._a(cond)["markout60"].append([round(100 * mk, 3), size])
             elif h == 600 and any(t == t_l for t, _ in s.marks):   # the kill counts narrow books only
@@ -2918,6 +3021,32 @@ class LPTest:
         the new size, markets no longer in the target start their exit. Written to the journal with every market
         dict, so a restart rebuilds the same state."""
         want = {m["cond"]: m for m in target if m["cond"] not in self.blocked and m.get("event") not in self.blocked_events}
+        # Checklist #4 & #7: cap concurrent open-position exits at max_exiting_open (flat exits retire immediately
+        # without consuming a slot). Weakest-yield (<$1/$100/d) open markets enter exiting first; excess open
+        # markets stay in target until an exiting slot frees up, trimming lowest-yield new additions to stay in budget.
+        if self.cfg.max_exiting_open > 0:
+            cur_ex_open = sum(1 for c, s in self.st.items()
+                              if c not in want and s.exit_since is not None and self._counts_as_open(s))
+            to_exit_open = [c for c, s in self.st.items()
+                            if c not in want and s.exit_since is None and self._counts_as_open(s)]
+            to_exit_open.sort(key=lambda c: (
+                float(self.st[c].m.get("m1_usd_day") or 0.0) / max(float(self.st[c].m.get("quote_cap") or 19.0), 1e-9),
+                c,
+            ))
+            allow = max(0, self.cfg.max_exiting_open - cur_ex_open)
+            retained = to_exit_open[allow:]
+            if retained:
+                for c in retained:
+                    want[c] = self.st[c].m
+                # Trim lowest-yield brand-new flat additions if retaining pushed total quote_cap above budget
+                new_cands = [c for c in want if c not in self.st]
+                new_cands.sort(key=lambda c: (
+                    float(want[c].get("m1_usd_day") or 0.0) / max(float(want[c].get("quote_cap") or 19.0), 1e-9),
+                    c,
+                ))
+                while new_cands and sum(float(m.get("quote_cap") or 0.0) for m in want.values()) > self.cfg.quote_budget_usd + 1e-9:
+                    drop_c = new_cands.pop(0)
+                    want.pop(drop_c, None)
         added, resized, retired, back = [], [], [], []
         for c, m in want.items():
             s = self.st.get(c)
@@ -2940,12 +3069,12 @@ class LPTest:
                 retired.append(c)
         self.target = set(want)
         self.last_rebalance = now
-        cap = sum(float(m.get("quote_cap") or 0.0) for m in target)
+        cap = sum(float(m.get("quote_cap") or 0.0) for m in want.values())
         self.j.write("rebalance", ts=now, target=sorted(want), added=added, resized=resized, retired=retired, back=back,
                      quote_cap=cap, summary=summary, markets={c: s.m for c, s in self.st.items()},
                      exiting={c: s.exit_since for c, s in self.st.items() if s.exit_since is not None})
         self.log(f"rebalance: {len(want)} markets, quote capital ${cap:.0f}, predicted M1 "
-                 f"${sum(float(m.get('m1_usd_day') or 0.0) for m in target):.2f}/day; +{len(added)} new, "
+                 f"${sum(float(m.get('m1_usd_day') or 0.0) for m in want.values()):.2f}/day; +{len(added)} new, "
                  f"{len(resized)} resized, {len(retired)} exiting; available {summary.get('available_markets', '?')} "
                  f"markets, ${summary.get('available_cap', 0):.0f} of quotes, M1 ${summary.get('available_m1', 0):.2f}/day")
 
@@ -3246,10 +3375,10 @@ class LPTest:
             over = sum(s.exposure() + (s.locked() if self.cfg.reserve_counts_pairs else 0.0)
                        for s in self.st.values()) >= reserve
         if self.cfg.max_open_pos_markets > 0:
-            open_pos_mkts = sum(1 for x in self.st.values() if abs(x.pos()) >= self.cfg.dust_shares)
+            open_pos_mkts = sum(1 for x in self.st.values() if self._counts_as_open(x))
             if open_pos_mkts >= self.cfg.max_open_pos_markets:
                 for c, x in self.st.items():
-                    if abs(x.pos()) < self.cfg.dust_shares:
+                    if not self._counts_as_open(x):
                         over_mkts.add(c)
         sample = now - self.last_sample >= self.cfg.sample_s
         for cond, s in list(self.st.items()):
@@ -3344,7 +3473,8 @@ class LPTest:
                 want, size = self._exit_quotes(s, ob, oa, now)
             else:
                 want = dict(zip(("bid", "ask"), targets(ob, oa, tick, c["v"], s.pos(), cap,
-                                                        self.cfg.quote_depth_ticks, self.cfg.max_spread_c)))
+                                                        self.cfg.quote_depth_ticks, self.cfg.max_spread_c,
+                                                        self.cfg.adaptive_depth)))
                 size = {"bid": s.m["N"], "ask": s.m["N"]}
                 if p2 and self.cfg.reduce_improve_always and abs(s.pos()) >= self.cfg.dust_shares:
                     red = "ask" if s.pos() > 0 else "bid"
@@ -3411,7 +3541,7 @@ class LPTest:
                             s.note_cancelled(o, now)
                         s.orders = {"bid": None, "ask": None}
                     else:
-                        if self.cfg.quote_depth_ticks > 0:
+                        if self.cfg.quote_depth_ticks > 0 or self.cfg.adaptive_depth:
                             s.note_cancelled(cur, now, ob=ob, oa=oa)
                         else:
                             s.note_cancelled(cur, now)
@@ -3496,11 +3626,21 @@ class LPTest:
                 a = self._a(cond)
                 a["m1"].append(c["rate"] * frac); a["frac"].append(frac)
                 a["comp_levels"].append(len(lv)); a["comp_size"].append(sum(z for _, z in lv))
+        if sample:
+            self.win_ticks += 1
         if sample and p2:                               # quote capital of the target portfolio; phase 6: only the
             def quoting(c):                             # markets quoting now (not waiting for their window, exiting
                 x = self.st.get(c)                      # or without orders)
                 return x is not None and (self.cfg.phase < 6 or (x.exit_since is None and any(x.orders.values())))
-            self.win_cap.append(sum(float(self.st[c].m.get("quote_cap") or 0.0) for c in self.target if quoting(c)))
+            act_cap = sum(float(self.st[c].m.get("quote_cap") or 0.0) for c in self.target if quoting(c))
+            tgt_cap = sum(float(self.st[c].m.get("quote_cap") or 0.0) for c in self.target if c in self.st)
+            self.win_cap.append(act_cap)
+            self.win_cap_target.append(tgt_cap)
+            if tgt_cap > 0 and act_cap / tgt_cap < self.cfg.util_alert_min - 1e-9:
+                if self.low_util_since is None:
+                    self.low_util_since = now
+            else:
+                self.low_util_since = None
         if not live_early_fills:
             await self._poll_fills(now)
         if getattr(self.ex, "needs_reconcile", False):
@@ -3544,8 +3684,24 @@ class LPTest:
                       "orders": sum(1 for x in self.st.values() for o in x.orders.values() if o),
                       "m1_usd_day_now": sum(a["m1"][-1] for a in self.acc.values() if a["m1"])}
                 if p2:
+                    q_now = self.win_cap[-1] if self.win_cap else 0.0
+                    t_now = self.win_cap_target[-1] if self.win_cap_target else 0.0
+                    util_now = round(q_now / t_now, 4) if t_now > 0 else None
+                    open_cnt = sum(1 for x in self.st.values() if self._counts_as_open(x))
+                    dust_cnt = sum(1 for x in self.st.values()
+                                   if abs(x.pos()) >= 1e-6 and not self._counts_as_open(x))
+                    ex_open = [x for x in self.st.values() if x.exit_since is not None and self._counts_as_open(x)]
+                    ex_gt6 = sum(1 for x in ex_open if x.pos_since is not None and now - x.pos_since >= 6 * 3600)
+                    ex_gt12 = sum(1 for x in ex_open if x.pos_since is not None and now - x.pos_since >= 12 * 3600)
+                    max_held = max(((now - x.pos_since) / 3600.0 for x in self.st.values()
+                                    if x.pos_since is not None and abs(x.pos()) >= self.cfg.dust_shares), default=0.0)
+                    low_u_h = round((now - self.low_util_since) / 3600.0, 2) if self.low_util_since is not None else 0.0
                     st.update(target=len(self.target), exiting=sum(1 for x in self.st.values() if x.exit_since is not None),
-                              quote_cap=self.win_cap[-1] if self.win_cap else 0.0, last_rebalance=self.last_rebalance,
+                              exiting_open=len(ex_open), exiting_open_gt6h=ex_gt6, exiting_open_gt12h=ex_gt12,
+                              open_pos_markets=open_cnt, dust_pos_markets=dust_cnt, max_held_h=round(max_held, 2),
+                              quote_cap=q_now, target_cap=t_now, util_pct=util_now,
+                              low_util_since=self.low_util_since, low_util_h=low_u_h,
+                              last_rebalance=self.last_rebalance,
                               next_rebalance=(self.last_rebalance + self.cfg.rebalance_h * 3600) if self.last_rebalance else None,
                               exposure=sum(x.exposure() for x in self.st.values()))
                 with open(self.status_path + ".tmp", "w") as f:
@@ -3847,12 +4003,14 @@ def phase6_check(events, cfg=None):
 
 def live_money(events):
     """Phase 8: the money of a live run by UTC day: M1 of the model (the "m1" samples), the rewards Polymarket paid
-    (the "earnings" event written at the day change), the 600 s markout (cents, size-weighted) and the fills; the
-    wallet (the "equity" events: USDC + positions at mid) at the start and now."""
+    (the "earnings" event written at the day change), the 600 s markout (cents, size-weighted; split into entry,
+    exit and all fills) and the fills; the wallet (the "equity" events: USDC + positions at mid) at the start and now."""
     day = lambda ts: time.strftime("%Y-%m-%d", time.gmtime(ts))
-    d = collections.defaultdict(lambda: {"m1": 0.0, "paid": None, "mk_c": 0.0, "mk_n": 0.0, "fills": 0})
+    d = collections.defaultdict(lambda: {"m1": 0.0, "paid": None, "mk_c": 0.0, "mk_n": 0.0,
+                                         "emk_c": 0.0, "emk_n": 0.0, "xmk_c": 0.0, "xmk_n": 0.0, "fills": 0})
     eq = [e for e in events if e.get("event") == "equity" and e.get("equity") is not None]
-    for e in events:
+    flags = _markout_sell_flags(events)
+    for i, e in enumerate(events):
         ev = e.get("event")
         if ev == "m1":
             d[day(e["ts"])]["m1"] += float(e.get("usd") or 0.0)
@@ -3860,16 +4018,31 @@ def live_money(events):
             d[e["day"]]["paid"] = sum(float(v) for v in (e.get("by_market") or {}).values())
         elif ev == "markout" and e.get("horizon") == 600:
             x = d[day(e["ts"])]
-            x["mk_c"] += 100 * float(e["markout"]) * float(e["size"]); x["mk_n"] += float(e["size"])
+            val = 100 * float(e["markout"]) * float(e["size"])
+            sz = float(e["size"])
+            x["mk_c"] += val; x["mk_n"] += sz
+            if flags[i]:
+                x["xmk_c"] += val; x["xmk_n"] += sz
+            else:
+                x["emk_c"] += val; x["emk_n"] += sz
         elif ev == "fill":
             d[day(e["ts"])]["fills"] += 1
     days = [{"day": k, "m1": round(v["m1"], 2), "paid": None if v["paid"] is None else round(v["paid"], 2),
              "ratio": round(v["paid"] / v["m1"], 2) if v["paid"] is not None and v["m1"] > 0 else None,
-             "markout600_c": round(v["mk_c"] / v["mk_n"], 2) if v["mk_n"] else None, "fills": v["fills"]}
+             "markout600_c": round(v["mk_c"] / v["mk_n"], 2) if v["mk_n"] else None,
+             "entry_markout600_c": round(v["emk_c"] / v["emk_n"], 2) if v["emk_n"] else None,
+             "exit_markout600_c": round(v["xmk_c"] / v["xmk_n"], 2) if v["xmk_n"] else None,
+             "fills": v["fills"]}
             for k, v in sorted(d.items())]
     full = [x for x in days if x["paid"] is not None and x["m1"] > 0]
+    mk_all, _ = markout_c(events, 600)
+    mk_en, _ = markout_c(events, 600, sell=False)
+    mk_ex, _ = markout_c(events, 600, sell=True)
     return {"days": days, "paid": round(sum(x["paid"] for x in full), 2), "m1_paid_days": round(sum(x["m1"] for x in full), 2),
             "ratio": round(sum(x["paid"] for x in full) / sum(x["m1"] for x in full), 2) if full else None,
+            "markout600_c": None if mk_all is None else round(mk_all, 2),
+            "entry_markout600_c": None if mk_en is None else round(mk_en, 2),
+            "exit_markout600_c": None if mk_ex is None else round(mk_ex, 2),
             "equity0": eq[0]["equity"] if eq else None, "equity": eq[-1]["equity"] if eq else None}
 
 
@@ -3890,7 +4063,7 @@ def phase2(events, net_per100_min=20.0, cv_max=0.5, share_max=0.4, ratio_min=0.6
     t_last = wins[-1]["end"]
     port = [w["m1_usd_day"] for w in wins]
     m1 = sum(port) / len(port)
-    caps = [w["cap_target"] for w in wins if w.get("cap_target")]
+    caps = [w["cap_target"] for w in wins if w.get("cap_target") is not None]
     cap = sum(caps) / len(caps) if caps else None
     cv = (sum((x - m1) ** 2 for x in port) / len(port)) ** 0.5 / m1 if m1 > 0 else None
     days = (t_last - wins[0]["start"]) / 86400
@@ -3901,13 +4074,22 @@ def phase2(events, net_per100_min=20.0, cv_max=0.5, share_max=0.4, ratio_min=0.6
     mtm = (pnls[-1] - pnls[0]) if len(pnls) > 1 else 0.0
     flat = [e for e in inside if e["event"] == "flatten"]
     reb = [e for e in inside if e["event"] == "rebalance"]
-    # prediction of rank() for the time each target was in force, against the window M1 of the same time
-    pred = []
+    # prediction of rank() and target quote_cap for the time each target was in force
+    pred, tgt_caps = [], []
     for w in wins:
         r = next((e for e in reversed(reb) if e["ts"] <= w["start"] + 1), None)
         if r is not None:
             pred.append(float((r.get("summary") or {}).get("m1_pred") or 0.0))
+        if w.get("target_cap") is not None:
+            tgt_caps.append(float(w["target_cap"]))
+        elif r is not None and r.get("quote_cap") is not None:
+            tgt_caps.append(float(r["quote_cap"]))
     pred_m1 = sum(pred) / len(pred) if pred else None
+    tgt_cap = sum(tgt_caps) / len(tgt_caps) if tgt_caps else None
+    util = (cap / tgt_cap) if (cap is not None and tgt_cap and tgt_cap > 0) else None
+    ex_open_vals = [int(w["exiting_open"]) for w in wins if w.get("exiting_open") is not None]
+    max_ex_open = max(ex_open_vals) if ex_open_vals else None
+    max_flat_held = max((float(e["held_h"]) for e in flat if e.get("held_h") is not None), default=0.0)
     last24 = [w for w in wins if w["start"] >= t_last - 86400]
     tot24 = sum(w["m1_usd_day"] for w in last24)
     share = {}
@@ -3916,12 +4098,16 @@ def phase2(events, net_per100_min=20.0, cv_max=0.5, share_max=0.4, ratio_min=0.6
             share[c] = share.get(c, 0.0) + (m["m1_usd_day"] or 0.0)
     mk = [x for w in wins for m in w["markets"].values() for x in m.get("markout60", [])]
     q = sum(z for _, z in mk)
-    mk600 = [e for e in inside if e["event"] == "markout" and e["horizon"] == 600]
+    mk600_all, mk600_all_n = markout_c(events, 600, t0, t_last)
+    mk600_en, mk600_en_n = markout_c(events, 600, t0, t_last, sell=False)
+    mk600_ex, mk600_ex_n = markout_c(events, 600, t0, t_last, sell=True)
     contracts = sum(m["contracts"] for w in wins for m in w["markets"].values())
     market_hours = sum(1 for w in wins for m in w["markets"].values() if m.get("samples")) * 0.5
     turnover = [len(e.get("added") or []) / max(1, len(e.get("target") or [])) for e in reb[1:]]
     ticks = sorted({round(e["ts"]) for e in inside if e["event"] in ("m1", "pnl")})
     out = {"hours": round((t_last - t0) / 3600, 1), "windows": len(wins), "quote_cap_usd": cap,
+           "target_cap_usd": tgt_cap, "utilization": util,
+           "max_exiting_open": max_ex_open, "max_flatten_held_h": round(max_flat_held, 2),
            "m1_usd_day": m1, "m1_per100": m1 * 100 / cap if cap else None,
            "rebates_usd": rebates, "rebates_per100": per100(rebates),
            "mtm_usd": mtm, "mtm_per100": per100(mtm),
@@ -3932,7 +4118,9 @@ def phase2(events, net_per100_min=20.0, cv_max=0.5, share_max=0.4, ratio_min=0.6
            "fills": sum(m["fills"] for w in wins for m in w["markets"].values()), "contracts": contracts,
            "contracts_per_market_day": contracts / (market_hours / 24) if market_hours else None,
            "markout60_c": sum(v * z for v, z in mk) / q if q else None, "markout60_p5_c": _wq(mk, 0.05) if mk else None,
-           "markout600_c": (100 * sum(e["markout"] * e["size"] for e in mk600) / sum(e["size"] for e in mk600)) if mk600 else None,
+           "markout600_c": mk600_all, "markout600_n": mk600_all_n,
+           "entry_markout600_c": mk600_en, "entry_markout600_n": mk600_en_n,
+           "exit_markout600_c": mk600_ex, "exit_markout600_n": mk600_ex_n,
            "rebalances": len(reb), "markets_per_rebalance": sum(len(e.get("target") or []) for e in reb) / len(reb) if reb else None,
            "turnover": sum(turnover) / len(turnover) if turnover else None,
            "exits": sum(1 for e in inside if e["event"] == "exit") + sum(len(e.get("retired") or []) for e in reb),
@@ -3972,10 +4160,51 @@ _NET_ERR = re.compile(r"URLError|HTTPError|Timeout|timed out|Connection|RemoteDi
                       r"Temporary failure|Name or service|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time", re.I)
 
 
-def markout_c(events, horizon, t0=None, t1=None):
-    """Size-weighted markout of the fills at `horizon` seconds, in cents, and the number of fills measured."""
-    mk = [e for e in events if e["event"] == "markout" and e.get("horizon") == horizon
-          and (t0 is None or e["ts"] >= t0) and (t1 is None or e["ts"] <= t1)]
+def _markout_sell_flags(events):
+    """Return a list of bools parallel to `events` indicating whether each 'markout' event came from a closing
+    (sell=True) fill. Uses the event's explicit 'sell' field when present; for legacy journals without it, matches
+    against preceding 'fill' events on (mkt, side, price, size) with fill_ts + horizon <= markout.ts."""
+    fills_by_key = collections.defaultdict(list)
+    for i, e in enumerate(events):
+        if e.get("event") == "fill":
+            k = (e.get("mkt"), e.get("side"), round(float(e.get("price") or 0.0), 6),
+                 round(float(e.get("size") or 0.0), 6))
+            fts = float(e["fill_ts"] if e.get("fill_ts") is not None else e.get("ts") or 0.0)
+            fills_by_key[k].append((fts, bool(e.get("sell")), i))
+    used = set()
+    flags = [False] * len(events)
+    for idx, e in enumerate(events):
+        if e.get("event") != "markout":
+            continue
+        if "sell" in e:
+            flags[idx] = bool(e["sell"])
+            continue
+        h = float(e.get("horizon") or 0.0)
+        mts = float(e.get("ts") or 0.0)
+        k = (e.get("mkt"), e.get("side"), round(float(e.get("price") or 0.0), 6),
+             round(float(e.get("size") or 0.0), 6))
+        best = None
+        for fts, is_sell, fidx in fills_by_key.get(k, ()):
+            if (fidx, h) in used:
+                continue
+            lag = mts - (fts + h)
+            if -5.0 <= lag <= 700.0:
+                if best is None or abs(lag) < best[0]:
+                    best = (abs(lag), is_sell, fidx)
+        if best is not None:
+            used.add((best[2], h))
+            flags[idx] = best[1]
+    return flags
+
+
+def markout_c(events, horizon, t0=None, t1=None, sell=None):
+    """Size-weighted markout of the fills at `horizon` seconds, in cents, and the number of fills measured.
+    sell=None: all fills; sell=False: entry fills only; sell=True: closing (sell=True) fills only."""
+    flags = _markout_sell_flags(events) if sell is not None else None
+    mk = [e for i, e in enumerate(events)
+          if e["event"] == "markout" and e.get("horizon") == horizon
+          and (t0 is None or e["ts"] >= t0) and (t1 is None or e["ts"] <= t1)
+          and (sell is None or flags[i] == bool(sell))]
     q = sum(float(e["size"]) for e in mk)
     return (100 * sum(float(e["markout"]) * float(e["size"]) for e in mk) / q if q else None), len(mk)
 
@@ -4059,87 +4288,6 @@ def h13_report(events_a, events_b, hours=72.0, m1_min=10.0, trade_min=-5.0, net_
     return out
 
 
-def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_lo=0.10, fill_ratio_hi=0.50,
-               d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=2.0):
-    """H20 paper test (research/PREREG_H20.md, phase 20): deep quoting (D=1) + flip-to-maker on Phase 8 weather
-    markets over `hours` of quoting, alongside Branch B (phase 21, D=2). Checks all 5 PREREG_H20 gates: Net >= $3/day,
-    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 2 N."""
-    def _arm_stats(ev):
-        r = phase2(ev, net_per100_min=net_usd_min * 100 / 150.0, hours=hours) if ev else {"verdict": "no data"}
-        starts = [e["ts"] for e in ev if e["event"] == "start"]
-        t0 = min(starts) if starts else None
-        t1 = (t0 + hours * 3600) if t0 is not None else None
-        inside = [e for e in ev if t0 is not None and t0 <= e["ts"] <= t1]
-        errs = [e for e in inside if e["event"] == "error"]
-        net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
-        entry = [e for e in inside if e["event"] == "fill" and not e.get("sell")]
-        exits = [e for e in inside if e["event"] == "fill" and e.get("sell")]
-        flats = [e for e in inside if e["event"] == "flatten"]
-        hrs = r.get("hours", 0.0)
-        days = hrs / 24.0 if hrs else 0.0
-        entry_day = len(entry) / days if days > 1e-6 else None
-        fill_vs_d0 = (entry_day / d0_fills_day) if entry_day is not None and d0_fills_day > 0 else None
-        exit_tot = len(exits) + len(flats)
-        hit = (len(exits) / exit_tot) if exit_tot > 0 else None
-        mk60, n60 = markout_c(ev, 60, t0, t1)
-        mk600, n600 = markout_c(ev, 600, t0, t1)
-        ratio = r.get("reward_actual_over_m1") if r.get("reward_actual_over_m1") is not None else r.get("fact_over_pred")
-        return {
-            "a": r, "hours": hrs, "m1_usd_day": r.get("m1_usd_day"), "m1_per100": r.get("m1_per100"),
-            "net_usd_day": r.get("net_usd_day"), "net_per100": r.get("net_per100"),
-            "m1_ratio": ratio, "fact_over_pred": r.get("fact_over_pred"),
-            "entry_fills": len(entry), "exit_fills": len(exits), "flattens": len(flats),
-            "entry_fills_day": entry_day, "fill_rate_vs_d0": fill_vs_d0, "maker_exit_rate": hit,
-            "mk60_c": mk60, "n60": n60, "mk600_c": mk600, "n600": n600,
-            "max_share": r.get("max_share_last24"),
-            "errors_bot": len(errs) - net_errs, "errors_net": net_errs,
-            "max_pos_n": max_pos_n(inside),
-            "stop": next((e for e in ev if e["event"] == "stop"), None),
-        }
-
-    sa = _arm_stats(events_a or [])
-    sb = _arm_stats(events_b or []) if events_b else None
-    v = lambda x, ok: x is not None and ok(x)
-    checks = {
-        f"net >= ${net_usd_min:g}/day on $150": v(sa["net_usd_day"], lambda x: x >= net_usd_min),
-        f"fill rate {fill_ratio_lo:.0%}-{fill_ratio_hi:.0%} of D=0": (
-            v(sa["fill_rate_vs_d0"], lambda x: fill_ratio_lo <= x <= fill_ratio_hi)),
-        f"M1 ratio >= {ratio_min:g}x model": v(sa["m1_ratio"], lambda x: x >= ratio_min),
-        f"markout 600 s >= {mk600_min:g} c": sa["n600"] > 0 and v(sa["mk600_c"], lambda x: x >= mk600_min),
-        f"bot errors 0, no stop, pos <= {pos_max:g} N": (
-            sa["errors_bot"] == 0 and sa["stop"] is None and sa["max_pos_n"] <= pos_max + 1e-9),
-    }
-    stop = sa["stop"]
-    out = {
-        "a": sa["a"], "hours_a": sa["hours"],
-        "m1_usd_day": sa["m1_usd_day"], "m1_per100": sa["m1_per100"],
-        "net_usd_day": sa["net_usd_day"], "net_per100": sa["net_per100"],
-        "m1_ratio": sa["m1_ratio"], "fact_over_pred": sa["fact_over_pred"],
-        "entry_fills": sa["entry_fills"], "exit_fills": sa["exit_fills"], "flattens": sa["flattens"],
-        "entry_fills_day": sa["entry_fills_day"], "fill_rate_vs_d0": sa["fill_rate_vs_d0"],
-        "maker_exit_rate": sa["maker_exit_rate"],
-        "mk60_c": sa["mk60_c"], "mk600_c": sa["mk600_c"], "n600": sa["n600"],
-        "max_share": sa["max_share"], "errors_bot": sa["errors_bot"], "errors_net": sa["errors_net"],
-        "max_pos_n": sa["max_pos_n"], "stopped": stop.get("reason") if stop else None,
-        "checks": checks,
-    }
-    if sb is not None:
-        out.update(
-            b_hours=sb["hours"], b_m1_usd_day=sb["m1_usd_day"], b_net_usd_day=sb["net_usd_day"],
-            b_entry_fills=sb["entry_fills"], b_entry_fills_day=sb["entry_fills_day"],
-            b_fill_rate_vs_d0=sb["fill_rate_vs_d0"], b_maker_exit_rate=sb["maker_exit_rate"],
-            b_mk60_c=sb["mk60_c"], b_mk600_c=sb["mk600_c"], b_errors=sb["errors_bot"],
-        )
-    if stop is not None:
-        out["verdict"] = f"FAIL: stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
-    elif out["hours_a"] < hours - 0.6:
-        out["verdict"] = f"running: A quoted {out['hours_a']:.1f} h of {hours:g}"
-    else:
-        bad = [k for k, ok in checks.items() if not ok]
-        out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
-    return out
-
-
 def h18_report(events, hours=72.0, m1_min=10.0, trade_min=-5.0, net_usd_min=10.0, net_per100_min=8.0,
                share_max=0.35, pos_max=1.5):
     """H18 paper test (research/PREREG_H18.md, phase 16): quiet-flow diversified liquidity rewards over `hours` of
@@ -4187,7 +4335,8 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
                d0_fills_day=38.7, ratio_min=0.6, mk600_min=-1.5, pos_max=2.0):
     """H20 paper test (research/PREREG_H20.md, phase 20): deep quoting (D=1) + flip-to-maker on Phase 8 weather
     markets over `hours` of quoting, alongside Branch B (phase 21, D=2). Checks all 5 PREREG_H20 gates: Net >= $3/day,
-    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s >= -1.5 c, 0 bot errors / no stop / pos <= 2 N."""
+    entry fill rate 10%-50% of D=0, M1 ratio >= 0.6x model, markout 600 s (entry AND all) >= -1.5 c, 0 bot errors /
+    no stop / pos <= 2 N."""
     def _arm_stats(ev):
         r = phase2(ev, net_per100_min=net_usd_min * 100 / 150.0, hours=hours) if ev else {"verdict": "no data"}
         starts = [e["ts"] for e in ev if e["event"] == "start"]
@@ -4207,6 +4356,8 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
         hit = (len(exits) / exit_tot) if exit_tot > 0 else None
         mk60, n60 = markout_c(ev, 60, t0, t1)
         mk600, n600 = markout_c(ev, 600, t0, t1)
+        entry_mk600, n_entry600 = markout_c(ev, 600, t0, t1, sell=False)
+        exit_mk600, n_exit600 = markout_c(ev, 600, t0, t1, sell=True)
         ratio = r.get("reward_actual_over_m1") if r.get("reward_actual_over_m1") is not None else r.get("fact_over_pred")
         return {
             "a": r, "hours": hrs, "m1_usd_day": r.get("m1_usd_day"), "m1_per100": r.get("m1_per100"),
@@ -4215,6 +4366,8 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
             "entry_fills": len(entry), "exit_fills": len(exits), "flattens": len(flats),
             "entry_fills_day": entry_day, "fill_rate_vs_d0": fill_vs_d0, "maker_exit_rate": hit,
             "mk60_c": mk60, "n60": n60, "mk600_c": mk600, "n600": n600,
+            "entry_mk600_c": entry_mk600, "n_entry600": n_entry600,
+            "exit_mk600_c": exit_mk600, "n_exit600": n_exit600,
             "max_share": r.get("max_share_last24"),
             "errors_bot": len(errs) - net_errs, "errors_net": net_errs,
             "max_pos_n": max_pos_n(inside),
@@ -4229,7 +4382,9 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
         f"fill rate {fill_ratio_lo:.0%}-{fill_ratio_hi:.0%} of D=0": (
             v(sa["fill_rate_vs_d0"], lambda x: fill_ratio_lo <= x <= fill_ratio_hi)),
         f"M1 ratio >= {ratio_min:g}x model": v(sa["m1_ratio"], lambda x: x >= ratio_min),
-        f"markout 600 s >= {mk600_min:g} c": sa["n600"] > 0 and v(sa["mk600_c"], lambda x: x >= mk600_min),
+        f"markout 600 s (entry & all) >= {mk600_min:g} c": (
+            sa["n_entry600"] > 0 and v(sa["entry_mk600_c"], lambda x: x >= mk600_min)
+            and sa["n600"] > 0 and v(sa["mk600_c"], lambda x: x >= mk600_min)),
         f"bot errors 0, no stop, pos <= {pos_max:g} N": (
             sa["errors_bot"] == 0 and sa["stop"] is None and sa["max_pos_n"] <= pos_max + 1e-9),
     }
@@ -4243,6 +4398,8 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
         "entry_fills_day": sa["entry_fills_day"], "fill_rate_vs_d0": sa["fill_rate_vs_d0"],
         "maker_exit_rate": sa["maker_exit_rate"],
         "mk60_c": sa["mk60_c"], "mk600_c": sa["mk600_c"], "n600": sa["n600"],
+        "entry_mk600_c": sa["entry_mk600_c"], "n_entry600": sa["n_entry600"],
+        "exit_mk600_c": sa["exit_mk600_c"], "n_exit600": sa["n_exit600"],
         "max_share": sa["max_share"], "errors_bot": sa["errors_bot"], "errors_net": sa["errors_net"],
         "max_pos_n": sa["max_pos_n"], "stopped": stop.get("reason") if stop else None,
         "checks": checks,
@@ -4252,7 +4409,10 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
             b_hours=sb["hours"], b_m1_usd_day=sb["m1_usd_day"], b_net_usd_day=sb["net_usd_day"],
             b_entry_fills=sb["entry_fills"], b_entry_fills_day=sb["entry_fills_day"],
             b_fill_rate_vs_d0=sb["fill_rate_vs_d0"], b_maker_exit_rate=sb["maker_exit_rate"],
-            b_mk60_c=sb["mk60_c"], b_mk600_c=sb["mk600_c"], b_errors=sb["errors_bot"],
+            b_mk60_c=sb["mk60_c"], b_mk600_c=sb["mk600_c"], b_n600=sb["n600"],
+            b_entry_mk600_c=sb["entry_mk600_c"], b_n_entry600=sb["n_entry600"],
+            b_exit_mk600_c=sb["exit_mk600_c"], b_n_exit600=sb["n_exit600"],
+            b_errors=sb["errors_bot"],
         )
     if stop is not None:
         out["verdict"] = f"FAIL: stopped ({out['stopped']}) after {out['hours_a']:.1f} h"
@@ -4261,6 +4421,170 @@ def h20_report(events_a, events_b=None, hours=48.0, net_usd_min=3.0, fill_ratio_
     else:
         bad = [k for k, ok in checks.items() if not ok]
         out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
+    return out
+
+
+_US_WX = ("nyc", "new york", "dallas", "miami", "san francisco", "chicago",
+          "los angeles", "atlanta", "seattle", "austin", "denver", "houston")
+
+
+def _is_us_wx(q):
+    ql = (q or "").lower()
+    return "°f" in ql or any(c in ql for c in _US_WX)
+
+
+def h20_v2_report(events, hours=24.0, util_min=0.70, util_min_hours=12.0, mk600_min=-0.5, us_mk600_min=-1.5,
+                  max_held_max=12.1, max_ex_open=2, min_pred_per100=3.0, pos_max=2.0,
+                  live_mode=False, min_entry_fills=10, min_all_fills=15, min_us_fills=5, min_us_fills_live=10):
+    """H20 v2 report (research/PREREG_H20_V2.md, phase 22): Adaptive D + 7-point slot/capital checklist on $100
+    quote budget. Separates strategy failure (markout / wallet / stop) from capital-management failure (utilization
+    < 70% of target_cap over >= 12 h window, exiting_open > 2, max_held_h > 12.1 h, admission violations < $3/$100/d).
+    Stage A requires min sample sizes (entry n >= 10, all n >= 15, US entry n >= 5) for PASS, returning EXTEND_48H
+    when operational/quality gates pass or are borderline but sample size is still below minimum."""
+    ev = events or []
+    r = phase2(ev, net_per100_min=2.0, hours=hours) if ev else {"verdict": "no data"}
+    starts = [e["ts"] for e in ev if e["event"] == "start"]
+    t0 = min(starts) if starts else None
+    t1 = (t0 + hours * 3600) if t0 is not None else None
+    inside = [e for e in ev if t0 is not None and t0 <= e["ts"] <= t1]
+    errs = [e for e in inside if e["event"] == "error"]
+    net_errs = sum(1 for e in errs if _NET_ERR.search(e.get("error", "")))
+    rebs = [e for e in inside if e["event"] == "rebalance"]
+    qmap = {}
+    for rb in rebs:
+        for c, m in (rb.get("markets") or {}).items():
+            if m.get("q"):
+                qmap[c] = m["q"]
+
+    # Track open position lifecycles to compute true max_held_h (closed AND still-open) and admission violations
+    pos_q, open_since = collections.defaultdict(float), {}
+    max_held_h = float(r.get("max_flatten_held_h") or 0.0)
+    bad_adm = 0
+    entry_fills = [e for e in inside if e["event"] == "fill" and not e.get("sell")]
+    exit_fills = [e for e in inside if e["event"] == "fill" and e.get("sell")]
+    flattens = [e for e in inside if e["event"] == "flatten"]
+    for e in inside:
+        if e["event"] in ("fill", "flatten"):
+            c = e["mkt"]
+            dq = e["size"] if e["side"] == "bid" else -e["size"]
+            prev = pos_q[c]
+            pos_q[c] += dq
+            if abs(prev) < 5.0 and abs(pos_q[c]) >= 5.0:
+                open_since[c] = e["ts"]
+                if e["event"] == "fill" and not e.get("sell") and min_pred_per100 > 0:
+                    rb = next((x for x in reversed(rebs) if x["ts"] <= e["ts"]), None)
+                    if rb is not None:
+                        m = (rb.get("markets") or {}).get(c)
+                        if m is not None and c in (rb.get("target") or []):
+                            cap_m = float(m.get("quote_cap") or 0.0)
+                            p100 = (float(m.get("m1_usd_day") or 0.0) * 100.0 / cap_m) if cap_m > 0 else 0.0
+                            if p100 + 1e-9 < min_pred_per100:
+                                bad_adm += 1
+            elif abs(pos_q[c]) < 5.0 and c in open_since:
+                max_held_h = max(max_held_h, (e["ts"] - open_since.pop(c)) / 3600.0)
+    t_now = inside[-1]["ts"] if inside else (t0 or 0.0)
+    for c, ts_o in open_since.items():
+        if abs(pos_q[c]) >= 5.0:
+            max_held_h = max(max_held_h, (t_now - ts_o) / 3600.0)
+
+    mk600_all, n600 = markout_c(ev, 600, t0, t1)
+    entry_mk600, n_en = markout_c(ev, 600, t0, t1, sell=False)
+    exit_mk600, n_ex = markout_c(ev, 600, t0, t1, sell=True)
+    us_ev = [e for e in ev if e.get("event") not in ("fill", "markout") or _is_us_wx(qmap.get(e.get("mkt"), ""))]
+    us_en_mk600, us_n_en = markout_c(us_ev, 600, t0, t1, sell=False)
+
+    lm = live_money(ev) if live_mode else None
+    wallet_d = ((lm["equity"] - lm["equity0"])
+                if lm and lm.get("equity") is not None and lm.get("equity0") is not None else None)
+    stop = next((e for e in ev if e["event"] == "stop"), None)
+    util = r.get("utilization")
+    util_win_h = (r.get("windows") or 0) * 0.5
+    max_ex = r.get("max_exiting_open") or 0
+    max_pn = max_pos_n(inside)
+    err_bot = len(errs) - net_errs
+    hrs = r.get("hours", 0.0)
+
+    v = lambda x, ok: x is not None and ok(x)
+    util_ok = util_win_h + 1e-9 >= util_min_hours and v(util, lambda x: x >= util_min)
+    if live_mode:
+        sample_ok = us_n_en >= min_us_fills_live
+        mk_val_ok = (v(entry_mk600, lambda x: x >= us_mk600_min)
+                     and (us_n_en == 0 or v(us_en_mk600, lambda x: x >= us_mk600_min)))
+        mk_ok = mk_val_ok and sample_ok
+        mk_label = f"entry markout 600 s (US n>={min_us_fills_live} & all) >= {us_mk600_min:g} c"
+    else:
+        sample_ok = (n_en >= min_entry_fills and n600 >= min_all_fills and us_n_en >= min_us_fills)
+        mk_val_ok = (v(entry_mk600, lambda x: x >= mk600_min)
+                     and v(mk600_all, lambda x: x >= -1.5)
+                     and (us_n_en == 0 or v(us_en_mk600, lambda x: x >= mk600_min)))
+        mk_ok = mk_val_ok and sample_ok
+        mk_label = (f"entry markout 600 s >= {mk600_min:g} c (entry n>={min_entry_fills}, "
+                    f"all n>={min_all_fills}, US n>={min_us_fills})")
+
+    checks = {
+        f"utilization AvgQ/target >= {util_min:.0%} (window >= {util_min_hours:g} h)": util_ok,
+        mk_label: mk_ok,
+        f"max_held_h <= {max_held_max:g} h": max_held_h <= max_held_max + 1e-9,
+        f"exiting open positions <= {max_ex_open}": max_ex <= max_ex_open,
+        f"0 entries < ${min_pred_per100:g}/$100/d": bad_adm == 0,
+        f"bot errors 0, no stop, pos <= {pos_max:g} N": err_bot == 0 and stop is None and max_pn <= pos_max + 1e-9,
+    }
+    if live_mode:
+        checks["wallet delta >= $0"] = wallet_d is not None and wallet_d >= 0.0
+
+    # Separate strategy failure vs capital-management failure (PREREG_H20_V2.md)
+    strat_fail = (not mk_ok) or (stop is not None) or (live_mode and wallet_d is not None and wallet_d < 0.0)
+    cap_fail = ((not util_ok) or (max_ex > max_ex_open)
+                or (max_held_h > max_held_max + 1e-9) or (bad_adm > 0))
+    fail_class = ("dual" if strat_fail and cap_fail else
+                  "strategy" if strat_fail else
+                  "capital" if cap_fail else "none")
+
+    out = {
+        "a": r, "hours": hrs, "util_window_h": round(util_win_h, 1),
+        "quote_cap_usd": r.get("quote_cap_usd"), "target_cap_usd": r.get("target_cap_usd"),
+        "utilization": util, "m1_usd_day": r.get("m1_usd_day"), "m1_per100": r.get("m1_per100"),
+        "net_usd_day": r.get("net_usd_day"), "net_per100": r.get("net_per100"),
+        "entry_fills": len(entry_fills), "exit_fills": len(exit_fills), "flattens": len(flattens),
+        "mk600_c": mk600_all, "n600": n600,
+        "entry_mk600_c": entry_mk600, "n_entry600": n_en,
+        "exit_mk600_c": exit_mk600, "n_exit600": n_ex,
+        "us_entry_mk600_c": us_en_mk600, "us_n_entry600": us_n_en,
+        "sample_ok": sample_ok,
+        "max_held_h": round(max_held_h, 2), "max_exiting_open": max_ex,
+        "bad_admission_entries": bad_adm, "errors_bot": err_bot, "errors_net": net_errs,
+        "max_pos_n": max_pn, "stopped": stop.get("reason") if stop else None,
+        "wallet_delta": wallet_d, "paid_ratio": lm.get("ratio") if lm else None,
+        "fail_class": fail_class, "checks": checks,
+    }
+    if stop is not None:
+        out["verdict"] = f"FAIL ({fail_class}): stopped ({out['stopped']}) after {hrs:.1f} h"
+    elif hrs < hours - 0.6:
+        out["verdict"] = f"running: quoted {hrs:.1f} h of {hours:g}"
+    else:
+        bad = [k for k, ok in checks.items() if not ok]
+        if not bad:
+            out["verdict"] = "PASS"
+        else:
+            ops_clean = (err_bot == 0 and bad_adm == 0 and max_ex <= max_ex_open and max_held_h <= max_held_max + 1e-9)
+            util_border = (util_win_h + 1e-9 >= util_min_hours and util is not None and 0.68 <= util)
+            mk_not_toxic = (n_en == 0 or (entry_mk600 is not None and entry_mk600 >= -0.6)) and (
+                n600 == 0 or (mk600_all is not None and mk600_all >= -1.5))
+            need_extend = ((not sample_ok)
+                           or (util is not None and 0.68 <= util < util_min)
+                           or (entry_mk600 is not None and -0.6 <= entry_mk600 < mk600_min))
+            if (not live_mode and hours <= 24.5 and ops_clean and util_border and mk_not_toxic and need_extend):
+                reasons = []
+                if not sample_ok:
+                    reasons.append(f"n<{min_entry_fills}/{min_all_fills}/{min_us_fills} "
+                                   f"(entry={n_en}, all={n600}, US={us_n_en})")
+                if util is not None and util < util_min:
+                    reasons.append(f"util={util:.1%}")
+                if entry_mk600 is not None and entry_mk600 < mk600_min:
+                    reasons.append(f"entry_mk={entry_mk600:+.2f}c")
+                out["verdict"] = "EXTEND_48H: " + ", ".join(reasons)
+            else:
+                out["verdict"] = f"FAIL ({fail_class}): " + ", ".join(bad)
     return out
 
 

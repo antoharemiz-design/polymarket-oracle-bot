@@ -27,6 +27,7 @@ POLYBOT_ALLOW_LIVE=yes, a private key, branch main, and Polymarket's geoblock ch
 While live, the geoblock check repeats every 10 minutes; if it turns blocked, quotes are pulled.
 """
 import asyncio
+import fcntl
 import json
 import logging
 import logging.handlers
@@ -334,7 +335,28 @@ class Service:
             status.cancel()
             self.write_status()
 
+    def _acquire_lock(self):
+        """Prevent duplicate twin PIDs from writing to the same run_dir simultaneously (23 Dec incident)."""
+        path = os.path.join(self.run_dir, ".service.lock")
+        fd = open(path, "a+")
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fd.seek(0)
+            holder = fd.read().strip() or "unknown"
+            fd.close()
+            self.log.error(f"another polybot instance already holds {path} (pid={holder}); refusing to start")
+            return None
+        fd.seek(0)
+        fd.truncate()
+        fd.write(f"{os.getpid()}\n")
+        fd.flush()
+        return fd
+
     async def run(self, stop=None):
+        lock_fd = self._acquire_lock()
+        if lock_fd is None:
+            return
         stop = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -364,6 +386,10 @@ class Service:
                 arm_stop.set()
                 tasks[1].cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fd.close()
 
     async def _in_thread(self, fn, stop, *args):
         """Run fn in a worker thread until it returns or `stop` is set (then it is told to stop and None is returned;
@@ -499,9 +525,9 @@ def _ago(sec):
     return f"{sec} с" if sec < 120 else f"{sec // 60} мин" if sec < 7200 else f"{sec / 3600:.1f} ч"
 
 
-def _phase2_lines(events, now, phase=2):
+def _phase2_lines(events, now, phase=2, loop_st=None):
     """status.md sections of a phase 2 run: the report so far (lp.phase2), the portfolio, exits, last errors."""
-    r = lp.phase2(events)
+    r = lp.phase2(events, hours=24.0 if phase >= 22 else 48.0)
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
     reb = [e for e in events if e["event"] == "rebalance"]
     last = reb[-1] if reb else None
@@ -512,7 +538,7 @@ def _phase2_lines(events, now, phase=2):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8, 20: 2, 21: 2}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8, 20: 2, 21: 2, 22: 2}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -532,10 +558,24 @@ def _phase2_lines(events, now, phase=2):
             f"${crit}); котировки в среднем ${fmt(r.get('quote_cap_usd'), '{:.0f}')}",
             f"- исполнений {r.get('fills', 0)}, контрактов {r.get('contracts', 0):.0f} "
             f"({fmt(r.get('contracts_per_market_day'), '{:.0f}')} на рынок в сутки); markout 60 с {fmt(r.get('markout60_c'))} ц, "
-            f"p5 {fmt(r.get('markout60_p5_c'))} ц; 600 с {fmt(r.get('markout600_c'))} ц",
+            f"p5 {fmt(r.get('markout60_p5_c'))} ц; 600 с вход {fmt(r.get('entry_markout600_c'), '{:+.2f}')} ц "
+            f"(n={r.get('entry_markout600_n', 0)}), выход {fmt(r.get('exit_markout600_c'), '{:+.2f}')} ц "
+            f"(n={r.get('exit_markout600_n', 0)}), все {fmt(r.get('markout600_c'), '{:+.2f}')} ц",
             f"- выходы из рынков {r.get('exits', 0)}, закрытий тейкером {r.get('flattens', 0)} "
             f"({r.get('flatten_contracts', 0):.0f} контрактов, ${r.get('flatten_cost_usd', 0.0):.2f}), рынков завершено {r.get('retired', 0)}",
             f"- простой {fmt(r.get('downtime_h'))} ч; запусков процесса {r.get('process_starts', 0)}; ошибок {r.get('errors', 0)}", ""]
+    if phase >= 20:
+        ls = loop_st or {}
+        u_str = f"{fmt(r.get('utilization'), '{:.1%}')} (${fmt(r.get('quote_cap_usd'), '{:.0f}')} / ${fmt(r.get('target_cap_usd'), '{:.0f}')})"
+        low_u = float(ls.get("low_util_h") or 0.0)
+        u_warn = f" ⚠ <70% уже {low_u:.1f} ч" if low_u >= 1.0 else ""
+        out[-1:-1] = [
+            f"- слоты и капитал: AvgQ/target {u_str}{u_warn}; открытых поз. (≥0.5N) {ls.get('open_pos_markets', '—')}, "
+            f"пыли (<0.5N) {ls.get('dust_pos_markets', '—')}; в (выход) открытых {ls.get('exiting_open', '—')} "
+            f"(пик {fmt(r.get('max_exiting_open'), '{:.0f}')}, лимит ≤ 2); позиций в выходе > 6 ч: {ls.get('exiting_open_gt6h', 0)} "
+            f"(> 12 ч: {ls.get('exiting_open_gt12h', 0)}); макс. удержание сейчас {fmt(ls.get('max_held_h'), '{:.1f}')} ч "
+            f"(тейкер-пик {fmt(r.get('max_flatten_held_h'), '{:.1f}')} ч)"
+        ]
     if (6 <= phase < 13) or phase >= 20:                # early weather window audit (phases 6-8 and H20)
         cfg6 = lp.from_env(phase=phase)
         c6 = lp.phase6_check(events, cfg6)
@@ -675,7 +715,9 @@ def _h20_lines(data, events_a, now, phase=20):
            f"| 2 | Входы от D=0 (exit hit rate) | {fmt(r['fill_rate_vs_d0'], '{:.0%}')} ({fmt(r['entry_fills_day'], '{:.1f}')}/д, "
            f"exit hit {fmt(r['maker_exit_rate'], '{:.0%}')}) | 10%–50% от D=0 | {mark(1)} |",
            f"| 3 | M1 факт / модель | {fmt(r['m1_ratio'])}× (M1 ${fmt(r['m1_usd_day'])}/д) | ≥ 0.6× | {mark(2)} |",
-           f"| 4 | Markout 600 с | {fmt(r['mk600_c'], '{:+.2f}')} ц (60 с {fmt(r['mk60_c'], '{:+.2f}')} ц, n={r['n600']}) | ≥ −1.5 ц | {mark(3)} |",
+           f"| 4 | Markout 600 с (вход / выход / все) | вход {fmt(r['entry_mk600_c'], '{:+.2f}')} ц (n={r['n_entry600']}), "
+           f"выход {fmt(r['exit_mk600_c'], '{:+.2f}')} ц (n={r['n_exit600']}), все {fmt(r['mk600_c'], '{:+.2f}')} ц (n={r['n600']}) "
+           f"| вход и все ≥ −1.5 ц | {mark(3)} |",
            f"| 5 | Ошибки бота (API); стоп; позиция | {r['errors_bot']} ({r['errors_net']}); {'стоп' if r['stopped'] else 'нет'}; "
            f"{r['max_pos_n']:.1f} N | 0; нет; ≤ 2 N | {mark(4)} |", ""]
     cst = _read_json(os.path.join(cdir, "service_status.json"), {}) or {}
@@ -701,8 +743,42 @@ def _h20_lines(data, events_a, now, phase=20):
         out += [f"- нетто **${fmt(r.get('b_net_usd_day'))}/день** (против D=1: **${fmt(r['net_usd_day'])}/день**), "
                 f"M1 ${fmt(r.get('b_m1_usd_day'))}/день; входы {fmt(r.get('b_entry_fills_day'), '{:.1f}')}/день "
                 f"({fmt(r.get('b_fill_rate_vs_d0'), '{:.0%}')} от D=0), exit hit {fmt(r.get('b_maker_exit_rate'), '{:.0%}')}",
-                f"- markout 60 с {fmt(r.get('b_mk60_c'), '{:+.2f}')} ц, 600 с {fmt(r.get('b_mk600_c'), '{:+.2f}')} ц; "
+                f"- markout 60 с {fmt(r.get('b_mk60_c'), '{:+.2f}')} ц, 600 с вход {fmt(r.get('b_entry_mk600_c'), '{:+.2f}')} ц "
+                f"(n={r.get('b_n_entry600', 0)}), выход {fmt(r.get('b_exit_mk600_c'), '{:+.2f}')} ц "
+                f"(n={r.get('b_n_exit600', 0)}), все {fmt(r.get('b_mk600_c'), '{:+.2f}')} ц; "
                 f"ошибок бота {r.get('b_errors', 0)}"]
+    return out + [""]
+
+
+def _h20_v2_lines(events, now, mode="paper"):
+    """status.md criteria table for H20 v2 (research/PREREG_H20_V2.md, phase 22 Adaptive D + 7-point checklist)."""
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    live = mode == "live"
+    hours = 72.0 if live else 24.0
+    r = lp.h20_v2_report(events, hours=hours, live_mode=live)
+    ok = list(r["checks"].values())
+    mark = lambda i: "✅" if ok[i] else "❌"
+    title = ("H20 v2 Live Canary ($100): критерии (research/PREREG_H20_V2.md)" if live
+             else "H20 v2 (Adaptive D, $100 paper): критерии (research/PREREG_H20_V2.md)")
+    mk_thr = ("США (n≥10) и все ≥ −1.5 ц" if live
+              else "вход ≥ −0.5 ц (n≥10), США (n≥5), все ≥ −1.5 ц (n≥15); ниже n → EXTEND_48H")
+    out = [f"## {title}", "",
+           (f"Вердикт: идёт, котирует {fmt(r['hours'], '{:.1f}')} ч из {hours:g}; до конца ❌ значит «пока не выполнен»"
+            if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}** (класс сбоя: {r['fail_class']})"), "",
+           "| # | Критерий | Сейчас | Порог | |", "|---|---|---|---|---|",
+           f"| 1 | Utilization AvgQ / target (окно {fmt(r.get('util_window_h'), '{:.1f}')} ч) | **{fmt(r['utilization'], '{:.1%}')}** "
+           f"(${fmt(r['quote_cap_usd'], '{:.0f}')} / ${fmt(r['target_cap_usd'], '{:.0f}')}) | ≥ 70% на окне ≥ 12 ч | {mark(0)} |",
+           f"| 2 | Entry markout 600 с (США / вход / все) | США {fmt(r['us_entry_mk600_c'], '{:+.2f}')} ц (n={r['us_n_entry600']}), "
+           f"вход {fmt(r['entry_mk600_c'], '{:+.2f}')} ц (n={r['n_entry600']}), все {fmt(r['mk600_c'], '{:+.2f}')} ц (n={r['n600']}) "
+           f"| {mk_thr} | {mark(1)} |",
+           f"| 3 | Макс. удержание позиции | {fmt(r['max_held_h'], '{:.1f}')} ч | ≤ 12.1 ч | {mark(2)} |",
+           f"| 4 | Открытых позиций в (выход) | пик {r['max_exiting_open']} | ≤ 2 | {mark(3)} |",
+           f"| 5 | Входов < $3/$100/д (< $0.57/рынок) | {r['bad_admission_entries']} | 0 | {mark(4)} |",
+           f"| 6 | Ошибки бота (API); стоп; позиция | {r['errors_bot']} ({r['errors_net']}); {'стоп' if r['stopped'] else 'нет'}; "
+           f"{r['max_pos_n']:.1f} N | 0; нет; ≤ 2 N | {mark(5)} |"]
+    if live:
+        out.append(f"| 7 | Кошелёк (реальный Δ) | ${fmt(r['wallet_delta'], '{:+.2f}')} "
+                   f"(paid/M1 {fmt(r['paid_ratio'])}×) | ≥ $0 | {mark(6)} |")
     return out + [""]
 
 
@@ -717,9 +793,13 @@ def _live_lines(events, phase=8):
            f"изменение ${fmt(d_eq)} (награды входят, когда выплачены)",
            f"- выплачено наград за полные дни ${fmt(r['paid'])} против M1 модели ${fmt(r['m1_paid_days'])}: "
            f"**{fmt(r['ratio'])}** (критерий: не меньше 0.6)", "",
-           "| День (UTC) | M1 модели, $ | Выплачено, $ | Выплачено / M1 | Markout 600 с, ц | Исполнений |", "|---|---|---|---|---|---|"]
+           "| День (UTC) | M1 модели, $ | Выплачено, $ | Выплачено / M1 | Markout 600 с (вход / выход / все), ц | Исполнений |",
+           "|---|---|---|---|---|---|"]
     for x in r["days"]:
-        out.append(f"| {x['day']} | {fmt(x['m1'])} | {fmt(x['paid'])} | {fmt(x['ratio'])} | {fmt(x['markout600_c'])} | {x['fills']} |")
+        mk_str = (f"{fmt(x.get('entry_markout600_c'), '{:+.2f}')} / "
+                  f"{fmt(x.get('exit_markout600_c'), '{:+.2f}')} / "
+                  f"{fmt(x.get('markout600_c'), '{:+.2f}')}")
+        out.append(f"| {x['day']} | {fmt(x['m1'])} | {fmt(x['paid'])} | {fmt(x['ratio'])} | {mk_str} | {x['fills']} |")
     return out + [""]
 
 
@@ -775,6 +855,11 @@ def render_status(data, now=None, log_lines=50):
             ("M1 сейчас (модель награды)", f"${loop_st.get('m1_usd_day_now', 0.0) or 0.0:.2f}/день"),
             ("Проверка здоровья", "⚠ " + hs["message"] if hs.get("alert") else
              f"ок, перезапусков подряд {hs.get('count', 0)}, проверка {_ago(now - hs['ts']) + ' назад' if hs.get('ts') else '—'}")]
+    if loop_st.get("target_cap"):
+        u_now = loop_st.get("util_pct")
+        rows.insert(-1, ("Utilization сейчас (AvgQ / target)",
+                         f"{u_now:.0%} (${loop_st.get('quote_cap', 0):.0f} / ${loop_st.get('target_cap', 0):.0f})"
+                         if u_now is not None else "—"))
     if mode == "live":
         rows.append(("Геоблок", "заблокирован" if st.get("geoblocked") else f"не заблокирован ({st.get('country') or '—'})"))
     out += ["| | |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows] + [""]
@@ -783,10 +868,12 @@ def render_status(data, now=None, log_lines=50):
         out += _h13_lines(data, events, now, phase=cfg.phase)
     elif mode == "paper" and 16 <= cfg.phase <= 18:
         out += _h18_lines(events, now, phase=cfg.phase)
+    elif cfg.phase >= 22:
+        out += _h20_v2_lines(events, now, mode=mode)
     elif mode == "paper" and cfg.phase >= 20:
         out += _h20_lines(data, events, now, phase=cfg.phase)
     if events and cfg.phase >= 2:
-        out += _phase2_lines(events, now, phase=cfg.phase)
+        out += _phase2_lines(events, now, phase=cfg.phase, loop_st=loop_st)
     if events and mode == "live" and cfg.phase >= 8:
         out += _live_lines(events, phase=cfg.phase)
     elif events:
