@@ -335,12 +335,13 @@ PHASE20 = {
 }
 # H20 Branch B (paper control arm): identical to PHASE20 except D = 2 ticks behind touch (ranked by M1(D=2)).
 PHASE21 = {"quote_depth_ticks": 2, "control_phase": 0}
-# H20 v2 (24 Dec, research/PREREG_H20_V2.md): Adaptive D (sp<=1c -> D=2, 2-3c -> D=1, >=4c skip) + 7-point slot
-# and capital management checklist on $100 quote budget (representative for $100 Live Canary). Eviction stays 12 h
-# (counterfactual simulation on 48 h Adaptive D and 68 h VPS D=2 proved 4-6 h destroys mean-reverting maker profits).
+# H20 v2 (24 Dec, research/PREREG_H20_V2.md; v2.1 25 Dec): Adaptive D (sp<=1c -> D=2, 2-3c -> D=1, >=4c skip) +
+# 7-point slot and capital management checklist on $100 quote budget (representative for $100 Live Canary).
+# Eviction stays 12 h (4-6 h rejected by simulation). v2.1 fixes allocate() max_share cascade (never collapse 2-4
+# markets into 1 worst), sets max_share=0.60 (each k=1 market is only $19 capital with $4 stop), and runs 48 h paper.
 PHASE22 = {
     "adaptive_depth": 1, "quote_depth_ticks": 1, "max_spread_c": 3.0,
-    "rebalance_h": 1.0, "keep_bonus": 1.5,
+    "rebalance_h": 1.0, "keep_bonus": 1.5, "max_share": 0.60,
     "inv_flatten_h": 12.0, "exit_window_h": 12.0,
     "min_pred_m1_per100": 3.0, "evict_pred_m1_per100": 1.0,
     "open_pos_min_frac": 0.5, "max_open_pos_markets": 3,
@@ -348,7 +349,7 @@ PHASE22 = {
     "util_alert_min": 0.70, "util_alert_h": 1.0,
     "quote_budget_usd": 100.0, "capital_usd": 120.0,
     "stop_loss_usd": 15.0, "mtm_stop_usd": 20.0,
-    "test_days": 1.0, "control_phase": 0,
+    "test_days": 2.0, "control_phase": 0,
 }
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
@@ -1121,7 +1122,7 @@ def allocate(rows, budget, kmax, markets_max, max_share, per_event=1):
     market takes more than max_share of the budget; if one carries more than max_share of the predicted M1, its
     size is cut by one unit (dropped at k = 1) and the budget is spread again.
     rows: [{cond, event, m1_k, cap_k, ...}] -> the chosen rows with k, m1_usd_day and quote_cap at that k."""
-    banned, kcap = set(), {}
+    banned, kcap, best_fallback = set(), {}, None
     while True:
         k, events, cap = {}, collections.Counter(), 0.0
         while True:
@@ -1155,8 +1156,16 @@ def allocate(rows, budget, kmax, markets_max, max_share, per_event=1):
                 out.append(dict(x, k=kk, m1_usd_day=x["m1_k"][kk - 1], quote_cap=x["cap_k"][kk - 1]))
         tot = sum(x["m1_usd_day"] for x in out)
         top = max(out, key=lambda x: x["m1_usd_day"], default=None)
-        if top is None or tot <= 0 or top["m1_usd_day"] / tot <= max_share or len(out) < 2:
+        if top is None or tot <= 0 or top["m1_usd_day"] / tot <= max_share:
             return out
+        # Keep the most-diversified multi-market fallback so an infeasible k=1 ban cascade
+        # (e.g. 2-3 available markets with max_share=0.4) never collapses into 1 worst market.
+        share = top["m1_usd_day"] / tot
+        if best_fallback is None or (len(out) > 1 and (
+                share < best_fallback[0] - 1e-9 or (abs(share - best_fallback[0]) <= 1e-9 and tot > best_fallback[1]))):
+            best_fallback = (share, tot, out)
+        if len(out) < 2:
+            return best_fallback[2] if best_fallback is not None else out
         if top["k"] > 1:
             kcap[top["cond"]] = top["k"] - 1
         else:
