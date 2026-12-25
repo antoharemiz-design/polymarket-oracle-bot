@@ -48,7 +48,7 @@ Counterfactual replay across `eviction in {4, 6, 8, 12} h` x `rebalance_h in {1,
 |---|---|---|
 | `phase` | `22` | H20 v2 (Adaptive D + 7-point slot checklist) |
 | `adaptive_depth` / `max_spread_c` | `1` / `3.0 c` | `spread <= 1 c -> D=2`, `2–3 c -> D=1`, `>= 4 c -> skip` |
-| `rebalance_h` / `keep_bonus` | `1.0 h` / `1.5` | Fast rotation to high-M1 weather pools; bonus applied AFTER admission |
+| `rebalance_h` / `keep_bonus` / `max_share` | `1.0 h` / `1.5` / `0.60` | Fast rotation; bonus AFTER admission; `max_share=0.60` + no `k=1` cascade collapse on small pools |
 | `inv_flatten_h` / `exit_window_h` | `12.0 h` / `12.0 h` | Static `entry + 1 tick` maker exit up to 12 h, then taker flatten (4–6 h explicitly rejected) |
 | `min_pred_m1_per100` | **`$3.0/$100/day`** (`>= $0.57/market` at `$19`) | **Checklist #5:** hard admission floor (0 entries `< $0.57/market`) |
 | `evict_pred_m1_per100` | **`$1.0/$100/day`** (`< $0.19/market` at `$19`) | **Checklist #7:** weakest slots dropped/evicted first when `$3+` candidate arrives |
@@ -57,7 +57,7 @@ Counterfactual replay across `eviction in {4, 6, 8, 12} h` x `rebalance_h in {1,
 | `util_alert_min` / `util_alert_h` | `0.70` / `1.0 h` | **Checklist #1:** operational alert in `polybot-health` + Telegram if `AvgQ/target < 70%` for `> 1 h` |
 | `quote_budget_usd` | **`$100.0`** | **Both 24 h VPS paper and Live Canary run at `$100`** so utilization is 1:1 representative |
 | `capital_usd` / `stop_loss_usd` / `mtm_stop_usd` | `$120` paper (`$170` live) / `$15` / `$20` | Hard wallet stop `$15`; reserve guard never starves `$100` slots |
-| `test_days` / `control_phase` | `1.0` (24 h paper) / `0` | 24 h VPS paper (3.0 days for Live Canary); no control arm B |
+| `test_days` / `control_phase` | `2.0` (48 h paper; extended after Dec 24–25 24 h `EXTEND_48H`) / `0` | 48 h VPS paper (3.0 days for Live Canary); no control arm B |
 | `block_after_taker_loss` / `market_loss_usd` | `1` / `$4.0` | Anti-tilt block after losing taker close; `$4` single-market loss cap |
 | PID lockfile (`Service._acquire_lock`) | `fcntl.flock` on `<run_dir>/.service.lock` | Guarantees `0` duplicate PIDs writing to same journal |
 
@@ -149,3 +149,17 @@ Empirical honest M1 density on `$100` budget with `admission = $3/$100/d`:
    - `sudo polybot live-check`
    - Set `LP_TEST_DAYS=3.0`, `LP_CAPITAL_USD=170`, `LP_STOP_LOSS_USD=15` in `/etc/polybot/env`
    - `sudo polybot mode live && sudo polybot new-run`
+
+---
+
+## 7. Addendum v2.1 (2026-12-25) — First 24 h Paper Audit & `max_share` Cascade Fix
+
+First Stage A 24 h paper run (`2026-12-24 10:12 UTC -> 2026-12-25 10:12 UTC`, commit `de0583172c`, Christmas Eve/Day) completed cleanly (`0` errors, `0` dup PIDs, `0` auto-live, `max_held_h=12.0 h`, `max_exiting_open=1`, `0` admission violations, `Net=+$5.83/$100/d`, `entry_mk600=+0.36 c`, `US=+1.50 c`) with formal verdict **`EXTEND_48H: n<10/15/5 (entry=4, all=7, US=2), util=68.8%`**.
+
+Forensic audit of all 25 rebalances revealed a bug in `polybot/lp.py:allocate()`: when 2–4 markets passed admission, `max_share=0.40` was mathematically infeasible and entered a `k=1` ban cascade, collapsing 2–4 good markets into **1 worst market** on **7/25 hours** (and banning #1 on 2 more hours, discarding `36%` of predicted M1 and halving fill count).
+
+**v2.1 patch (`h20-v2-1-max-share-fix`):**
+1. `allocate()` preserves the best multi-market fallback whenever a `k=1` ban cascade cannot satisfy `max_share` (never collapsing 2–4 markets into 1 worst market; genuine outliers with feasible alternatives are still banned).
+2. `PHASE22`: `max_share = 0.60` (each `k=1` market risks only `$19` capital with `$4` stop) and `test_days = 2.0` (48 h extended Stage A paper on post-Christmas liquidity).
+3. `service.render_status()`: uses actual `run["test_days"] * 24` for Stage A verdict window (`48 h`).
+

@@ -944,8 +944,8 @@ class H20V2Phase22Test(unittest.TestCase):
         self.assertEqual((c.adaptive_depth, c.max_spread_c, c.rebalance_h, c.inv_flatten_h), (1, 3.0, 1.0, 12.0))
         self.assertEqual((c.min_pred_m1_per100, c.evict_pred_m1_per100, c.open_pos_min_frac), (3.0, 1.0, 0.5))
         self.assertEqual((c.max_open_pos_markets, c.max_exiting_open, c.instant_retire_flat), (3, 2, 1))
-        self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.test_days, c.control_phase),
-                         (100.0, 120.0, 15.0, 1.0, 0))
+        self.assertEqual((c.quote_budget_usd, c.capital_usd, c.stop_loss_usd, c.test_days, c.control_phase, c.max_share),
+                         (100.0, 120.0, 15.0, 2.0, 0, 0.60))
         # Adaptive D: 1c -> D=2, 2c -> D=1, 3c -> D=1, 4c -> skip
         self.assertEqual(lp.targets([(0.49, 50)], [(0.50, 50)], 0.01, 4.5, 0.0, 20.0, 1, 3.0, 1), (0.47, 0.52))
         self.assertEqual(lp.targets([(0.49, 50)], [(0.51, 50)], 0.01, 4.5, 0.0, 20.0, 1, 3.0, 1), (0.48, 0.52))
@@ -1105,6 +1105,25 @@ class H20V2Phase22Test(unittest.TestCase):
         lock2 = s2._acquire_lock()
         self.assertIsNotNone(lock2)
         lock2.close()
+
+    def test_allocate_no_max_share_cascade_collapse_on_small_pool(self):
+        # Dec 24-25 production bug: 2-4 available markets with max_share=0.40 collapsed into 1 worst market!
+        row = lambda c, m1: {"cond": c, "event": f"E{c}", "m1_k": [m1], "cap_k": [19.0]}
+        # Case 1 (19:04 UTC): 3 markets ($2.50, $1.68, $0.84) with max_share=0.40 -> MUST keep all 3 ($5.02), NOT 1 ($0.84)!
+        out3 = lp.allocate([row("A", 2.50), row("B", 1.68), row("C", 0.84)], 100.0, 1, 40, 0.40)
+        self.assertEqual({x["cond"] for x in out3}, {"A", "B", "C"})
+        self.assertAlmostEqual(sum(x["m1_usd_day"] for x in out3), 5.02, places=4)
+        # Case 2 (22:01 / 08:50 / 09:49 UTC): 2 markets ($1.78, $0.71) -> MUST keep BOTH ($2.49), NOT 1 ($0.71)!
+        out2 = lp.allocate([row("A", 1.78), row("B", 0.71)], 100.0, 1, 40, 0.40)
+        self.assertEqual({x["cond"] for x in out2}, {"A", "B"})
+        # Case 3 (10:12 UTC): 5 markets ($2.72 + 4x$0.965 = $6.58) with PHASE22 max_share=0.60 -> keeps ALL 5!
+        out5 = lp.allocate([row("A", 2.72), row("B", 1.00), row("C", 0.98), row("D", 0.96), row("E", 0.92)],
+                           100.0, 1, 40, 0.60)
+        self.assertEqual(len(out5), 5)
+        # Case 4: Genuine dominant outlier with 4 balanced alternatives STILL gets banned when feasible!
+        out_dom = lp.allocate([row("DOM", 10.0), row("A", 1.0), row("B", 1.0), row("C", 1.0), row("D", 1.0)],
+                              100.0, 1, 40, 0.40)
+        self.assertEqual({x["cond"] for x in out_dom}, {"A", "B", "C", "D"})
 
 
 if __name__ == "__main__":

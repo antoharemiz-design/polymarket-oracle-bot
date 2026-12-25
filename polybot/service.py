@@ -525,9 +525,9 @@ def _ago(sec):
     return f"{sec} с" if sec < 120 else f"{sec // 60} мин" if sec < 7200 else f"{sec / 3600:.1f} ч"
 
 
-def _phase2_lines(events, now, phase=2, loop_st=None):
+def _phase2_lines(events, now, phase=2, loop_st=None, hours=None):
     """status.md sections of a phase 2 run: the report so far (lp.phase2), the portfolio, exits, last errors."""
-    r = lp.phase2(events, hours=24.0 if phase >= 22 else 48.0)
+    r = lp.phase2(events, hours=hours if hours is not None else 48.0)
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
     reb = [e for e in events if e["event"] == "rebalance"]
     last = reb[-1] if reb else None
@@ -750,11 +750,11 @@ def _h20_lines(data, events_a, now, phase=20):
     return out + [""]
 
 
-def _h20_v2_lines(events, now, mode="paper"):
+def _h20_v2_lines(events, now, mode="paper", hours=None):
     """status.md criteria table for H20 v2 (research/PREREG_H20_V2.md, phase 22 Adaptive D + 7-point checklist)."""
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
     live = mode == "live"
-    hours = 72.0 if live else 24.0
+    hours = float(hours) if hours is not None else (72.0 if live else 48.0)
     r = lp.h20_v2_report(events, hours=hours, live_mode=live)
     ok = list(r["checks"].values())
     mark = lambda i: "✅" if ok[i] else "❌"
@@ -864,16 +864,17 @@ def render_status(data, now=None, log_lines=50):
         rows.append(("Геоблок", "заблокирован" if st.get("geoblocked") else f"не заблокирован ({st.get('country') or '—'})"))
     out += ["| | |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows] + [""]
     events = lp.load_events(run_dir, mode)
+    run_h = (float(run["test_days"]) * 24.0) if run.get("test_days") else (cfg.test_days * 24.0)
     if mode == "paper" and 13 <= cfg.phase <= 15:
         out += _h13_lines(data, events, now, phase=cfg.phase)
     elif mode == "paper" and 16 <= cfg.phase <= 18:
         out += _h18_lines(events, now, phase=cfg.phase)
     elif cfg.phase >= 22:
-        out += _h20_v2_lines(events, now, mode=mode)
+        out += _h20_v2_lines(events, now, mode=mode, hours=run_h)
     elif mode == "paper" and cfg.phase >= 20:
         out += _h20_lines(data, events, now, phase=cfg.phase)
     if events and cfg.phase >= 2:
-        out += _phase2_lines(events, now, phase=cfg.phase, loop_st=loop_st)
+        out += _phase2_lines(events, now, phase=cfg.phase, loop_st=loop_st, hours=run_h if cfg.phase >= 22 else 48.0)
     if events and mode == "live" and cfg.phase >= 8:
         out += _live_lines(events, phase=cfg.phase)
     elif events:
