@@ -351,6 +351,22 @@ PHASE22 = {
     "stop_loss_usd": 15.0, "mtm_stop_usd": 20.0,
     "test_days": 2.0, "control_phase": 0,
 }
+# Phase 23 (1 Jan 2027, research/PREREG_PHASE23.md): "Unthrottled US-only D=1" (Variant B).
+# Inherits ALL 7 slot/capital management fixes from PHASE22 while restricting to the 11 US weather stations
+# (where entry markout remained positive across Dec 17-30), relaxing max_spread_c=4.0 c, event_markets_max=2,
+# admission=$2/$100/day, budget=$150 (7 slots), and tightening pos_hard_mult=1.0 to cap single-market drift.
+US_WX_CITIES = "atlanta,austin,chicago,dallas,denver,houston,los-angeles,miami,nyc,san-francisco,seattle"
+PHASE23 = {
+    "wx_cities_allow": US_WX_CITIES,
+    "adaptive_depth": 0, "quote_depth_ticks": 1, "max_spread_c": 4.0,
+    "event_markets_max": 2,
+    "min_pred_m1_per100": 2.0,
+    "pos_hard_mult": 1.0,
+    "quote_budget_usd": 150.0, "capital_usd": 175.0,
+    "stop_loss_usd": 15.0, "mtm_stop_usd": 25.0,
+    "markets_max": 7,
+    "test_days": 2.0, "control_phase": 0,
+}
 PHASE4 = {"sell_to_reduce": 1, "liquidate_on_stop": 1, "equity_stop": 1, "equity_every_s": 60.0,
           "market_loss_usd": 6.0, "markout_kill_usd": 3.0, "vol_risk_usd": 4.0, "vol_k": 2.0,
           "fill_cooldown_s": 300.0,
@@ -413,6 +429,9 @@ def from_env(phase=None) -> LPConfig:
             setattr(c, k, v)
     if c.phase >= 22:
         for k, v in PHASE22.items():
+            setattr(c, k, v)
+    if c.phase >= 23:
+        for k, v in PHASE23.items():
             setattr(c, k, v)
     for f in dataclasses.fields(c):
         raw = os.environ.get("LP_" + f.name.upper())
@@ -555,6 +574,16 @@ def phase22_config(**kw) -> LPConfig:
     """LPConfig with the H20 v2 settings (phase 20 + PHASE22 Adaptive D & 7-point slot checklist)."""
     c = phase20_config(phase=22)
     for k, v in PHASE22.items():
+        setattr(c, k, v)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+def phase23_config(**kw) -> LPConfig:
+    """LPConfig with the Phase 23 settings (phase 22 + PHASE23 US-only D=1, sp<=4c, ev_max=2, adm=$2, $150)."""
+    c = phase22_config(phase=23)
+    for k, v in PHASE23.items():
         setattr(c, k, v)
     for k, v in kw.items():
         setattr(c, k, v)
@@ -4594,6 +4623,105 @@ def h20_v2_report(events, hours=24.0, util_min=0.70, util_min_hours=12.0, mk600_
                 out["verdict"] = "EXTEND_48H: " + ", ".join(reasons)
             else:
                 out["verdict"] = f"FAIL ({fail_class}): " + ", ".join(bad)
+    return out
+
+
+def phase23_report(events, hours=48.0, live_mode=False, min_avail_us=4.0, min_m1_model=2.40,
+                   paid_mult=1.23, us_mk600_min=-0.5, min_us_fills=5, min_us_fills_live=10,
+                   min_net_per100_live=3.0, max_held_max=12.1, max_ex_open=2,
+                   min_pred_per100=2.0, pos_max=1.05):
+    """Phase 23 report (research/PREREG_PHASE23.md, Variant B: US-only D=1, sp<=4c, ev_max=2, adm=$2/$100/d, $150).
+    Step 2 (48 h paper) PASS gates:
+      - avg available US markets >= 4.0
+      - honest M1 model >= $2.40/day (projected paid >= $3.00/day at 1.23x)
+      - US entry markout 600 s >= -0.5 c on >= 5 fills
+      - paper net >= $0/day (M1 + trading >= 0)
+      - 0 bad admissions (< $2/$100/d), 0 non-US markets quoted, max_held_h <= 12.1 h, exiting_open <= 2
+      - 0 bot errors, no stop, max position <= 1.05 N (pos_hard_mult=1.0 protection)
+    Step 3 (48-72 h Live Canary $150, stop $15) PASS gates:
+      - wallet delta >= $0, Net/$100 >= $3.0/day, paid/M1 >= 0.6x
+      - US entry markout 600 s >= -0.5 c on >= 10 fills (hard refuse < -1.0 c)
+      - 0 errors, 0 stops, 0 limit violations, 0 non-US markets.
+    """
+    base = h20_v2_report(events, hours=hours, util_min=0.70, util_min_hours=12.0,
+                         mk600_min=us_mk600_min, us_mk600_min=us_mk600_min,
+                         max_held_max=max_held_max, max_ex_open=max_ex_open,
+                         min_pred_per100=min_pred_per100, pos_max=pos_max,
+                         live_mode=live_mode, min_entry_fills=min_us_fills,
+                         min_all_fills=min_us_fills, min_us_fills=min_us_fills,
+                         min_us_fills_live=min_us_fills_live)
+    ev = events or []
+    starts = [e["ts"] for e in ev if e["event"] == "start"]
+    t0 = min(starts) if starts else None
+    t1 = (t0 + hours * 3600) if t0 is not None else None
+    inside = [e for e in ev if t0 is not None and t0 <= e["ts"] <= t1]
+    rebs = [e for e in inside if e["event"] == "rebalance"]
+    avails = [float(rb["summary"]["available_markets"]) for rb in rebs
+              if isinstance(rb.get("summary"), dict) and "available_markets" in rb["summary"]]
+    avg_avail = (sum(avails) / len(avails)) if avails else None
+    non_us_targets = 0
+    for rb in rebs:
+        mkts = rb.get("markets") or {}
+        for c in (rb.get("target") or []):
+            q = (mkts.get(c) or {}).get("q") or ""
+            if q and not _is_us_wx(q):
+                non_us_targets += 1
+
+    m1_day = base.get("m1_usd_day")
+    m1_paid_est = (m1_day * paid_mult) if m1_day is not None else None
+    net_day = base.get("net_usd_day")
+    net_p100 = base.get("net_per100")
+    us_mk = base.get("us_entry_mk600_c")
+    us_n = base.get("us_n_entry600") or 0
+    err_bot = base.get("errors_bot") or 0
+    stop = base.get("stopped")
+    max_pn = base.get("max_pos_n") or 0.0
+    max_held = base.get("max_held_h") or 0.0
+    max_ex = base.get("max_exiting_open") or 0
+    bad_adm = base.get("bad_admission_entries") or 0
+    wallet_d = base.get("wallet_delta")
+    paid_ratio = base.get("paid_ratio")
+    hrs = base.get("hours") or 0.0
+    qcap = base.get("quote_cap_usd")
+    live_net_p100 = ((wallet_d / (hrs / 24.0)) / qcap * 100.0
+                     if (live_mode and wallet_d is not None and hrs > 0 and qcap and qcap > 0) else None)
+
+    v = lambda x, ok: x is not None and ok(x)
+    req_n = min_us_fills_live if live_mode else min_us_fills
+    mk_ok = (us_n >= req_n) and v(us_mk, lambda x: x >= us_mk600_min)
+    limits_ok = (max_held <= max_held_max + 1e-9 and max_ex <= max_ex_open
+                 and bad_adm == 0 and non_us_targets == 0)
+    ops_ok = (err_bot == 0 and stop is None and max_pn <= pos_max + 1e-9)
+
+    if live_mode:
+        checks = {
+            "wallet delta >= $0": wallet_d is not None and wallet_d >= 0.0,
+            f"US entry markout 600 s >= {us_mk600_min:g} c (n>={req_n})": mk_ok,
+            f"live Net/$100 >= ${min_net_per100_live:g}/d": v(live_net_p100, lambda x: x >= min_net_per100_live),
+            "paid / M1 >= 0.6x": v(paid_ratio, lambda x: x >= 0.6),
+            "slot & US-only limits (held<=12.1h, ex<=2, adm=0, nonUS=0)": limits_ok,
+            f"bot errors 0, no stop, pos <= {pos_max:g} N": ops_ok,
+        }
+    else:
+        checks = {
+            f"avg available US pool >= {min_avail_us:g} markets": v(avg_avail, lambda x: x >= min_avail_us),
+            f"M1 model >= ${min_m1_model:.2f}/d (paid >= $3.00/d)": v(m1_day, lambda x: x >= min_m1_model),
+            f"US entry markout 600 s >= {us_mk600_min:g} c (n>={req_n})": mk_ok,
+            "paper Net (M1 + trading) >= $0/d": v(net_day, lambda x: x >= 0.0),
+            "slot & US-only limits (held<=12.1h, ex<=2, adm=0, nonUS=0)": limits_ok,
+            f"bot errors 0, no stop, pos <= {pos_max:g} N": ops_ok,
+        }
+
+    out = dict(base, avg_avail_us=round(avg_avail, 2) if avg_avail is not None else None,
+               non_us_targets=non_us_targets, m1_paid_est=m1_paid_est,
+               live_net_per100=live_net_p100, checks=checks)
+    if stop is not None:
+        out["verdict"] = f"FAIL: stopped ({stop}) after {hrs:.1f} h"
+    elif hrs < hours - 0.6:
+        out["verdict"] = f"running: quoted {hrs:.1f} h of {hours:g}"
+    else:
+        bad = [k for k, ok in checks.items() if not ok]
+        out["verdict"] = "PASS" if not bad else "FAIL: " + ", ".join(bad)
     return out
 
 

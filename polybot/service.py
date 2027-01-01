@@ -538,7 +538,7 @@ def _phase2_lines(events, now, phase=2, loop_st=None, hours=None):
         if e["event"] == "pnl":
             pos = e.get("positions") or pos
     out = [f"## Ход прогона (фаза {phase})", ""]
-    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8, 20: 2, 21: 2, 22: 2}.get(phase, 20)   # net per $100 a day of the phase's preregistration
+    crit = {5: 6, 6: 10, 7: 10, 8: 10, 13: 8, 14: 8, 15: 8, 16: 8, 17: 8, 18: 8, 20: 2, 21: 2, 22: 2, 23: 0}.get(phase, 20)   # net per $100 a day of the phase's preregistration
     if last:
         nxt = last["ts"] + lp.from_env(phase=max(2, phase)).rebalance_h * 3600
         sm = last.get("summary") or {}
@@ -750,6 +750,53 @@ def _h20_lines(data, events_a, now, phase=20):
     return out + [""]
 
 
+def _phase23_lines(events, now, mode="paper", hours=None):
+    """status.md criteria table for Phase 23 (research/PREREG_PHASE23.md, Variant B: US-only D=1, $150)."""
+    fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
+    live = mode == "live"
+    hours = float(hours) if hours is not None else (72.0 if live else 48.0)
+    r = lp.phase23_report(events, hours=hours, live_mode=live)
+    ok = list(r["checks"].values())
+    mark = lambda i: "✅" if ok[i] else "❌"
+    title = ("Phase 23 Live Canary (США D=1, $150): критерии (research/PREREG_PHASE23.md)" if live
+             else "Phase 23 (США D=1, $150 paper): критерии (research/PREREG_PHASE23.md)")
+    out = [f"## {title}", "",
+           (f"Вердикт: идёт, котирует {fmt(r['hours'], '{:.1f}')} ч из {hours:g}; до конца ❌ значит «пока не выполнен»"
+            if r["verdict"].startswith("running") else f"Вердикт: **{r['verdict']}**"), "",
+           "| # | Критерий | Сейчас | Порог | |", "|---|---|---|---|---|"]
+    if live:
+        out += [
+            f"| 1 | Кошелёк (реальный Δ) | **${fmt(r['wallet_delta'], '{:+.2f}')}** | ≥ $0 | {mark(0)} |",
+            f"| 2 | Entry markout 600 с (США) | **{fmt(r['us_entry_mk600_c'], '{:+.2f}')} ц** (n={r['us_n_entry600']}) "
+            f"| ≥ −0.5 ц при n≥10 (отказ < −1.0 ц) | {mark(1)} |",
+            f"| 3 | Live Net на $100/день | ${fmt(r['live_net_per100'], '{:+.2f}')} | ≥ $3.00/д | {mark(2)} |",
+            f"| 4 | Выплаты / M1 модели | {fmt(r['paid_ratio'])}× (M1 ${fmt(r['m1_usd_day'])}/д) | ≥ 0.6× | {mark(3)} |",
+            f"| 5 | Слоты и US-only (удерж.; выход; adm<$2; не-США) | {fmt(r['max_held_h'], '{:.1f}')} ч; "
+            f"пик {r['max_exiting_open']}; {r['bad_admission_entries']}; {r['non_us_targets']} "
+            f"| ≤12.1 ч; ≤2; 0; 0 | {mark(4)} |",
+            f"| 6 | Ошибки бота (API); стоп; позиция | {r['errors_bot']} ({r['errors_net']}); "
+            f"{'стоп' if r['stopped'] else 'нет'}; {r['max_pos_n']:.2f} N | 0; нет; ≤ 1.05 N | {mark(5)} |",
+        ]
+    else:
+        out += [
+            f"| 1 | Средний доступный пул США | **{fmt(r['avg_avail_us'], '{:.1f}')}** рынков "
+            f"(Util {fmt(r['utilization'], '{:.1%}')}, ${fmt(r['quote_cap_usd'], '{:.0f}')}/${fmt(r['target_cap_usd'], '{:.0f}')}) "
+            f"| ≥ 4.0 рынков | {mark(0)} |",
+            f"| 2 | M1 модели (оценка paid 1.23×) | **${fmt(r['m1_usd_day'])}/д** (paid ~${fmt(r['m1_paid_est'])}/д) "
+            f"| ≥ $2.40/д (paid ≥ $3.00/д) | {mark(1)} |",
+            f"| 3 | Entry markout 600 с (США) | **{fmt(r['us_entry_mk600_c'], '{:+.2f}')} ц** (n={r['us_n_entry600']}) "
+            f"| ≥ −0.5 ц при n≥5 | {mark(2)} |",
+            f"| 4 | Paper Net (M1 + торговля) | **${fmt(r['net_usd_day'], '{:+.2f}')}/д** "
+            f"(${fmt(r['net_per100'], '{:+.2f}')}/$100) | ≥ $0/д | {mark(3)} |",
+            f"| 5 | Слоты и US-only (удерж.; выход; adm<$2; не-США) | {fmt(r['max_held_h'], '{:.1f}')} ч; "
+            f"пик {r['max_exiting_open']}; {r['bad_admission_entries']}; {r['non_us_targets']} "
+            f"| ≤12.1 ч; ≤2; 0; 0 | {mark(4)} |",
+            f"| 6 | Ошибки бота (API); стоп; позиция | {r['errors_bot']} ({r['errors_net']}); "
+            f"{'стоп' if r['stopped'] else 'нет'}; {r['max_pos_n']:.2f} N | 0; нет; ≤ 1.05 N | {mark(5)} |",
+        ]
+    return out + [""]
+
+
 def _h20_v2_lines(events, now, mode="paper", hours=None):
     """status.md criteria table for H20 v2 (research/PREREG_H20_V2.md, phase 22 Adaptive D + 7-point checklist)."""
     fmt = lambda x, f="{:.2f}": "—" if x is None else f.format(x)
@@ -869,6 +916,8 @@ def render_status(data, now=None, log_lines=50):
         out += _h13_lines(data, events, now, phase=cfg.phase)
     elif mode == "paper" and 16 <= cfg.phase <= 18:
         out += _h18_lines(events, now, phase=cfg.phase)
+    elif cfg.phase >= 23:
+        out += _phase23_lines(events, now, mode=mode, hours=run_h)
     elif cfg.phase >= 22:
         out += _h20_v2_lines(events, now, mode=mode, hours=run_h)
     elif mode == "paper" and cfg.phase >= 20:
