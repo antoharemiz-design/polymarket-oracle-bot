@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import tempfile
+import time
 import types
 import unittest
 
@@ -1124,6 +1125,174 @@ class H20V2Phase22Test(unittest.TestCase):
         out_dom = lp.allocate([row("DOM", 10.0), row("A", 1.0), row("B", 1.0), row("C", 1.0), row("D", 1.0)],
                               100.0, 1, 40, 0.40)
         self.assertEqual({x["cond"] for x in out_dom}, {"A", "B", "C", "D"})
+
+    def test_phase23_config_us_only_d1_and_all_7_slot_fixes(self):
+        cfg = lp.from_env(23)
+        cfg2 = lp.phase23_config()
+        self.assertEqual(cfg, cfg2)
+        # US-only 11 stations from wxfair.WX_STATIONS
+        allow = {x.strip() for x in cfg.wx_cities_allow.split(",") if x.strip()}
+        self.assertEqual(allow, {
+            "atlanta", "austin", "chicago", "dallas", "denver",
+            "houston", "los-angeles", "miami", "nyc", "san-francisco", "seattle",
+        })
+        # Core Variant B parameters
+        self.assertEqual(cfg.adaptive_depth, 0)
+        self.assertEqual(cfg.quote_depth_ticks, 1)
+        self.assertEqual(cfg.max_spread_c, 4.0)
+        self.assertEqual(cfg.min_comp_levels, 2.0)
+        self.assertEqual(cfg.event_markets_max, 2)
+        self.assertEqual(cfg.min_pred_m1_per100, 2.0)
+        self.assertEqual(cfg.pos_hard_mult, 1.0)
+        self.assertEqual(cfg.quote_budget_usd, 150.0)
+        self.assertEqual(cfg.capital_usd, 175.0)
+        self.assertEqual(cfg.stop_loss_usd, 15.0)
+        self.assertEqual(cfg.markets_max, 7)
+        self.assertEqual(cfg.paper_queue, 3)
+        self.assertEqual(cfg.test_days, 2.0)
+        self.assertEqual(cfg.control_phase, 0)
+        # All 7 Phase 22 slot-management fixes inherited
+        self.assertEqual(cfg.open_pos_min_frac, 0.5)
+        self.assertEqual(cfg.max_open_pos_markets, 3)
+        self.assertEqual(cfg.exit_at_entry_ticks, 1)
+        self.assertEqual(cfg.inv_flatten_h, 12.0)
+        self.assertEqual(cfg.exit_window_h, 12.0)
+        self.assertEqual(cfg.block_after_taker_loss, 1)
+        self.assertEqual(cfg.max_exiting_open, 2)
+        self.assertEqual(cfg.instant_retire_flat, 1)
+        self.assertEqual(cfg.util_alert_min, 0.70)
+        self.assertEqual(cfg.evict_pred_m1_per100, 1.0)
+
+    def test_phase23_wx_allowed_only_us_cities(self):
+        cfg = lp.phase23_config()
+        now = 1798800000.0  # 2027-01-01 10:40 UTC -> Jan 3 is inside [-72h, -24h]
+        for q in (
+            "Will the highest temperature in New York City be between 40°F and 41°F on January 3?",
+            "Will the highest temperature in Los Angeles be between 64°F and 65°F on January 3?",
+            "Will the highest temperature in Austin be between 76°F and 77°F on January 3?",
+            "Will the highest temperature in San Francisco be between 56°F and 57°F on January 3?",
+            "Will the highest temperature in Miami be between 74°F and 75°F on January 3?",
+            "Will the highest temperature in Chicago be between 34°F and 35°F on January 3?",
+        ):
+            ok, why, where = lp.wx_allowed(cfg, q, now)
+            self.assertTrue(ok, f"US market rejected: {q} ({why})")
+            self.assertEqual(where, "in")
+        for q in (
+            "Will the highest temperature in London be 8°C on January 3?",
+            "Will the highest temperature in Toronto be 1°C on January 3?",
+            "Will the highest temperature in Munich be 2°C on January 3?",
+            "Will the highest temperature in Seoul (Incheon) be 3°C on January 3?",
+            "Will the highest temperature in Buenos Aires be 30°C on January 3?",
+            "Will the highest temperature in Hong Kong be 19°C on January 3?",
+        ):
+            ok, why, _ = lp.wx_allowed(cfg, q, now)
+            self.assertFalse(ok, f"non-US market leaked through: {q}")
+
+    def test_phase23_event_markets_max_2_and_admission_2(self):
+        # Allocate up to 2 adjacent bins per US city-day (not 3, not capped at 1)
+        rows = [
+            {"cond": "NYC1", "event": "EV_NYC", "m1_k": [1.20], "cap_k": [19.0]},
+            {"cond": "NYC2", "event": "EV_NYC", "m1_k": [1.00], "cap_k": [19.0]},
+            {"cond": "NYC3", "event": "EV_NYC", "m1_k": [0.90], "cap_k": [19.0]},
+            {"cond": "AUS1", "event": "EV_AUS", "m1_k": [0.80], "cap_k": [19.0]},
+            {"cond": "AUS2", "event": "EV_AUS", "m1_k": [0.50], "cap_k": [19.0]},
+        ]
+        cfg = lp.phase23_config()
+        out = lp.allocate(rows, cfg.quote_budget_usd, cfg.kmax, cfg.markets_max, cfg.max_share, cfg.event_markets_max)
+        conds = {x["cond"] for x in out}
+        self.assertEqual(conds, {"NYC1", "NYC2", "AUS1", "AUS2"})
+        self.assertNotIn("NYC3", conds)
+
+    def test_phase23_pos_hard_mult_1_caps_sweep_without_move_away_pause(self):
+        # With pos_hard_mult=1.0, normal move-away reprice keeps 2 orders immediately (0s delay),
+        # while a market moving INTO our resting order pauses that side for inflight_s=60s so
+        # worst-case position cannot reach 2.0N = 40 shares (the Dec 19 LA -$4.20 drift failure).
+        cfg = lp.phase23_config()
+        t_now = [1798800000.0]  # 2027-01-01 10:40 UTC -> Jan 3 is inside [-72h, -24h]
+        m = self._mk("C1", mid=0.51, m1=1.20, cap=19.0,
+                     q="Will the highest temperature in Austin be between 76°F and 77°F on January 3?")
+        ex = lp.PaperExec(trades_fn=lambda _: [], clock=lambda: t_now[0], queue=3)
+        books_cur = {m["yes"]: ([(0.50, 50.0), (0.49, 50.0)], [(0.52, 50.0), (0.53, 50.0)], 0.01)}
+        tmp = tempfile.mkdtemp()
+        j = lp.Journal(os.path.join(tmp, "p23.jsonl"))
+        t = lp.LPTest(cfg, ex, j, [m], books_fn=lambda _: books_cur, clock=lambda: t_now[0])
+        cfgs = {m["cond"]: {"v": 4.5, "min": 20.0, "rate": 30.0}}
+        # Step 1: initial D=1 orders at bid=0.49, ask=0.53 (2 orders standing)
+        asyncio.run(t.step(t_now[0], cfgs))
+        s = t.st[m["cond"]]
+        self.assertEqual(s.orders["bid"][1], 0.49)
+        self.assertEqual(s.orders["ask"][1], 0.53)
+        # Step 2: market ticks UP (0.51 / 0.53): bid moves AWAY -> reprices immediately to 0.50;
+        # ask (0.53) was reached by top-of-book -> inflight pause for 60s blocks placing new 0.54 (prevents 40 NO!)
+        t_now[0] += 5.0
+        books_cur[m["yes"]] = ([(0.51, 50.0), (0.50, 50.0)], [(0.53, 50.0), (0.54, 50.0)], 0.01)
+        asyncio.run(t.step(t_now[0], cfgs))
+        self.assertIsNotNone(s.orders["bid"])
+        self.assertEqual(s.orders["bid"][1], 0.50)
+        self.assertIsNone(s.orders["ask"])  # paused 60s because old 0.53 could still fill!
+        # Step 3: after inflight_s (61s) with no fill, ask safely resumes at 0.54
+        t_now[0] += 61.0
+        asyncio.run(t.step(t_now[0], cfgs))
+        self.assertIsNotNone(s.orders["ask"])
+        self.assertEqual(s.orders["ask"][1], 0.54)
+        j.close()
+
+    def test_phase23_report_and_status_rendering(self):
+        def make_p23(avail=5, m1=3.10, mk_c=0.40, n_en=6, pnl_end=0.50, non_us=False,
+                     bad_adm=False, live=False, wallet_d=4.0, paid_ratio=1.20):
+            q = ("Will the highest temperature in London be 8°C on January 3?" if non_us
+                 else "Will the highest temperature in Austin be between 76°F and 77°F on January 3?")
+            ev = [{"event": "start", "ts": NOW, "quote_cap": 114.0},
+                  {"event": "rebalance", "ts": NOW, "target": ["C1"],
+                   "summary": {"m1_pred": 5.5, "available_markets": avail},
+                   "markets": {"C1": {"q": q, "k": 1, "m1_usd_day": 0.25 if bad_adm else 0.90,
+                                      "quote_cap": 19.0, "N": 20.0}}}]
+            for i in range(96):  # 48 h
+                t0 = NOW + i * 1800
+                ev.append({"event": "window", "ts": t0 + 1800, "start": t0, "end": t0 + 1800, "m1_usd_day": m1,
+                           "cap_target": 95.0, "target_cap": 114.0, "exiting_open": 1,
+                           "markets": {"C1": {"m1_usd_day": m1, "fills": 0, "contracts": 0,
+                                              "markout60": [], "rebate": 0.0, "samples": 30}}})
+            ev.append({"event": "pnl", "ts": NOW, "pnl": 0.0, "positions": {"C1": [0, 0]}})
+            ev.append({"event": "pnl", "ts": NOW + 48 * 3600, "pnl": pnl_end, "positions": {"C1": [0, 0]}})
+            for i in range(n_en):
+                ts = NOW + (i + 1) * 3600
+                ev.append({"event": "fill", "ts": ts, "mkt": "C1", "side": "bid", "price": 0.48, "size": 20.0, "order": f"E{i}"})
+                ev.append({"event": "markout", "ts": ts + 600, "mkt": "C1", "horizon": 600, "side": "bid",
+                           "price": 0.48, "size": 20.0, "mid": 0.48 + mk_c / 100.0, "markout": mk_c / 100.0, "sell": False})
+                ev.append({"event": "fill", "ts": ts + 600, "mkt": "C1", "side": "ask", "price": 0.49, "size": 20.0,
+                           "order": f"X{i}", "sell": True})
+            if live:
+                ev.append({"event": "equity", "ts": NOW, "equity": 175.0})
+                ev.append({"event": "equity", "ts": NOW + 48 * 3600, "equity": 175.0 + wallet_d})
+                ev.append({"event": "m1", "ts": NOW + 100, "mkt": "C1", "frac": 0.1, "usd": m1})
+                ev.append({"event": "earnings", "ts": NOW + 48 * 3600,
+                           "day": time.strftime("%Y-%m-%d", time.gmtime(NOW + 100)),
+                           "by_market": {"C1": m1 * paid_ratio}})
+            return ev
+
+        self.assertTrue(lp.phase23_report([], hours=48.0)["verdict"].startswith("running"))
+        self.assertEqual(lp.phase23_report(make_p23(), hours=48.0)["verdict"], "PASS")
+        self.assertTrue(lp.phase23_report(make_p23(avail=3), hours=48.0)["verdict"].startswith("FAIL"))
+        self.assertTrue(lp.phase23_report(make_p23(m1=2.0), hours=48.0)["verdict"].startswith("FAIL"))
+        self.assertTrue(lp.phase23_report(make_p23(mk_c=-0.8), hours=48.0)["verdict"].startswith("FAIL"))
+        self.assertTrue(lp.phase23_report(make_p23(n_en=4), hours=48.0)["verdict"].startswith("FAIL"))
+        self.assertTrue(lp.phase23_report(make_p23(non_us=True), hours=48.0)["verdict"].startswith("FAIL"))
+        self.assertTrue(lp.phase23_report(make_p23(bad_adm=True), hours=48.0)["verdict"].startswith("FAIL"))
+        # Live Canary pass/fail
+        self.assertEqual(lp.phase23_report(make_p23(live=True, n_en=10, wallet_d=8.0), hours=48.0, live_mode=True)["verdict"], "PASS")
+        self.assertTrue(lp.phase23_report(make_p23(live=True, n_en=10, wallet_d=-1.0), hours=48.0, live_mode=True)["verdict"].startswith("FAIL"))
+        # status.md rendering uses Phase 23 section
+        tmp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(tmp, "paper"), exist_ok=True)
+        with open(os.path.join(tmp, "paper", "run.json"), "w") as f:
+            json.dump({"phase": 23, "test_days": 2.0}, f)
+        with open(os.path.join(tmp, "paper", "paper.jsonl"), "w") as f:
+            for e in make_p23():
+                f.write(json.dumps(e) + "\n")
+        md = service.render_status(tmp, now=NOW + 48 * 3600 + 60)
+        self.assertIn("Phase 23 (США D=1, $150 paper)", md)
+        self.assertIn("Вердикт: **PASS**", md)
 
 
 if __name__ == "__main__":
